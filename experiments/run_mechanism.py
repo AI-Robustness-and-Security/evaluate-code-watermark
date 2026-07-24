@@ -64,6 +64,7 @@ def run_mechanism(args: argparse.Namespace) -> dict:
         max_samples=args.max_samples,
         language=args.language,
         library=args.library,
+        from_huggingface=args.from_huggingface,
     )
     transformers_config = load_code_model(
         args.model, device=args.device, max_new_tokens=args.max_new_tokens

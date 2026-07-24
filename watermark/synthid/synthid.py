@@ -44,10 +44,18 @@ class SynthIDConfig(BaseConfig):
         self.threshold = self.config_dict['threshold']
         self.watermark_mode = self.config_dict['watermark_mode']
         self.num_leaves = self.config_dict['num_leaves']
+        # Continuous U[0,1] g-values (GoF paper) vs discrete Bernoulli(0.5) (MarkLLM default).
+        self.g_distribution = self.config_dict.get('g_distribution', 'bernoulli')
+        self.repeat_mask = int(self.config_dict.get('repeat_mask', 1))
 
         # Validate detect mode
         if self.watermark_mode not in ['distortionary', 'non-distortionary']:
             raise InvalidWatermarkModeError(self.watermark_mode)
+        if self.g_distribution not in ['uniform', 'bernoulli']:
+            raise ValueError(
+                f"Invalid g_distribution: {self.g_distribution}. "
+                "Expected 'uniform' (continuous) or 'bernoulli' (discrete)."
+            )
         
         self.top_k = getattr(self.transformers_config, 'top_k', -1)
         self.temperature = getattr(self.transformers_config, 'temperature', 0.7)
@@ -97,8 +105,22 @@ class SynthIDUtils:
             current_hash = torch.add(current_hash, increment)
         return current_hash
 
+    def sum_probs_for_lower_g_values(self, g_values_at_depth, probs):
+        """Sum of probabilities for tokens with g-values less than each token's g-value."""
+        batch_size, _ = g_values_at_depth.shape
+        result = torch.zeros_like(probs)
+
+        for b in range(batch_size):
+            g_values_expanded = g_values_at_depth[b].unsqueeze(1)
+            g_values_transposed = g_values_at_depth[b].unsqueeze(0)
+            comparison_mask = g_values_transposed < g_values_expanded
+            result[b] = torch.sum(comparison_mask * probs[b].unsqueeze(0), dim=1)
+
+        return result
+
     def update_scores(
         self,
+        g_distribution: str,
         scores: torch.FloatTensor,
         g_values: torch.FloatTensor,
     ) -> torch.FloatTensor:
@@ -106,6 +128,7 @@ class SynthIDUtils:
 
         We assume that the scores are in the log space.
         Args:
+            g_distribution: 'uniform' (continuous) or 'bernoulli' (discrete).
             scores: Scores (batch_size, vocab_size).
             g_values: G values (batch_size, vocab_size, depth).
 
@@ -117,10 +140,17 @@ class SynthIDUtils:
 
         probs = torch.softmax(scores, dim=1)
 
-        for i in range(depth):
-            g_values_at_depth = g_values[:, :, i]
-            g_mass_at_depth = (g_values_at_depth * probs).sum(axis=1, keepdims=True)
-            probs = probs * (1 + g_values_at_depth - g_mass_at_depth)
+        if g_distribution == 'uniform':
+            for i in range(depth):
+                g_values_at_depth = g_values[:, :, i]
+                prob_lower_g_values = self.sum_probs_for_lower_g_values(g_values_at_depth, probs)
+                probs = probs * (probs + 2 * prob_lower_g_values)
+                probs = probs / torch.sum(probs, dim=1, keepdim=True)
+        else:
+            for i in range(depth):
+                g_values_at_depth = g_values[:, :, i]
+                g_mass_at_depth = (g_values_at_depth * probs).sum(axis=1, keepdims=True)
+                probs = probs * (1 + g_values_at_depth - g_mass_at_depth)
 
         log_probs = torch.log(probs)
         log_probs = torch.where(
@@ -263,14 +293,21 @@ class SynthIDLogitsProcessor(LogitsProcessor):
         self.context_history_size = config.context_history_size
         self.device = config.device
         
-        # Initialize sampling table
-        self.sampling_table = torch.randint(
-            low=0,
-            high=2,
-            size=(self.sampling_table_size,),
-            generator=self.utils.rng,
-            device=self.device,
-        )
+        # Initialize sampling table: continuous U[0,1] or discrete Bernoulli(0.5)
+        if self.config.g_distribution == 'uniform':
+            self.sampling_table = torch.rand(
+                size=(self.sampling_table_size,),
+                generator=self.utils.rng,
+                device=self.device,
+            )
+        else:
+            self.sampling_table = torch.randint(
+                low=0,
+                high=2,
+                size=(self.sampling_table_size,),
+                generator=self.utils.rng,
+                device=self.device,
+            )
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         """Process logits to add watermark."""
@@ -311,21 +348,30 @@ class SynthIDLogitsProcessor(LogitsProcessor):
         
         if self.config.watermark_mode == "non-distortionary":
             # Update scores based on g values
-            updated_scores = self.utils.update_scores(scores_top_k, g_values)
-            
-            # Check for repeated context
-            hash_context = hash_context[:, None]
-            is_repeated = (self.state["context_history"] == hash_context).any(dim=1, keepdim=True)
-            # Update context history
-            self.state["context_history"] = torch.cat((hash_context, self.state["context_history"]), dim=1)[:, :-1]
+            updated_scores = self.utils.update_scores(
+                self.config.g_distribution, scores_top_k, g_values
+            )
+
+            if self.config.repeat_mask == 1:
+                hash_context = hash_context[:, None]
+                is_repeated = (self.state["context_history"] == hash_context).any(dim=1, keepdim=True)
+                self.state["context_history"] = torch.cat(
+                    (hash_context, self.state["context_history"]), dim=1
+                )[:, :-1]
+            else:
+                is_repeated = torch.tensor(
+                    [False] * batch_size, device=self.device
+                ).unsqueeze(1)
 
         elif self.config.watermark_mode == "distortionary":
             # Update scores based on g values
-            updated_scores = self.utils.update_scores_distortionary(scores_top_k, g_values, self.config.num_leaves)
-            
-            # Disable context repetition check
-            is_repeated = torch.tensor([False] * batch_size, device=self.device)
-        
+            updated_scores = self.utils.update_scores_distortionary(
+                scores_top_k, g_values, self.config.num_leaves
+            )
+            is_repeated = torch.tensor(
+                [False] * batch_size, device=self.device
+            ).unsqueeze(1)
+
         # Return original scores if context is repeated, otherwise return updated scores
         return torch.where(is_repeated, scores, updated_scores)
 
@@ -517,6 +563,30 @@ class SynthID(BaseWatermark):
         watermarked_text = self.config.generation_tokenizer.batch_decode(encoded_watermarked_text, skip_special_tokens=True)[0]
         return watermarked_text
     
+    def get_pivotal(self, text: str):
+        """Return per-token mean g-values (pivotal stats) and raw g-values.
+
+        Used by GoF detection: under continuous uniform g-values, the mean over
+        depth is Irwin–Hall / depth and is transformed to Uniform via PIT.
+
+        Returns:
+            pivotal: np.ndarray shape (seq_len_after_ngram,)
+            g_values: np.ndarray shape (seq_len_after_ngram, depth)
+        """
+        encoded_text = self.config.generation_tokenizer(
+            text,
+            return_tensors="pt",
+            add_special_tokens=False,
+        )["input_ids"].to(self.config.device)
+        g_values = self.logits_processor.compute_g_values(encoded_text)
+        pivotal = torch.mean(g_values, dim=-1)
+        return pivotal.squeeze().cpu().numpy(), g_values.squeeze().cpu().numpy()
+
+    @property
+    def watermarking_depth(self) -> int:
+        """Number of tournament layers (= len(keys))."""
+        return len(self.config.keys)
+
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
         """Detect watermark in the text.
         
@@ -543,16 +613,12 @@ class SynthID(BaseWatermark):
             eos_token_id=self.config.generation_tokenizer.eos_token_id
         )[:, self.config.ngram_len - 1:]
         
-        if self.config.watermark_mode == "non-distortionary":
-            # Compute context repetition mask
+        if self.config.watermark_mode == "non-distortionary" and self.config.repeat_mask == 1:
             context_repetition_mask = self.logits_processor.compute_context_repetition_mask(
                 input_ids=encoded_text
             )
-        
-            # Combine masks
             combined_mask = context_repetition_mask * eos_mask
-        
-        elif self.config.watermark_mode == "distortionary":
+        else:
             combined_mask = eos_mask
         
         # Calculate mean score

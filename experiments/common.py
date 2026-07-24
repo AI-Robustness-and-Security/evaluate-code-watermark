@@ -85,6 +85,11 @@ def add_shared_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--language", type=str, default=None, help="HumanEvalPack language filter.")
     parser.add_argument("--library", type=str, default=None, help="DS-1000 library filter.")
     parser.add_argument(
+        "--from_huggingface",
+        action="store_true",
+        help="If local JSONL is missing, download once via datasets.load_dataset.",
+    )
+    parser.add_argument(
         "--max_new_tokens",
         type=int,
         default=200,
@@ -111,18 +116,35 @@ def load_dataset(
     max_samples: int = 20,
     language: Optional[str] = None,
     library: Optional[str] = None,
+    from_huggingface: bool = False,
 ) -> BaseDataset:
     """Factory returning HumanEval / MBPP / DS-1000 / HumanEvalPack loaders."""
     key = name.lower().replace("-", "").replace("_", "")
     if key in ("humaneval",):
-        return HumanEvalDataset(data_source=data_source, max_samples=max_samples)
+        return HumanEvalDataset(
+            data_source=data_source,
+            max_samples=max_samples,
+            from_huggingface=from_huggingface,
+        )
     if key in ("mbpp",):
-        return MBPPDataset(data_source=data_source, max_samples=max_samples)
+        return MBPPDataset(
+            data_source=data_source,
+            max_samples=max_samples,
+            from_huggingface=from_huggingface,
+        )
     if key in ("ds1000", "ds-1000"):
-        return DS1000Dataset(data_source=data_source, max_samples=max_samples, library=library)
+        return DS1000Dataset(
+            data_source=data_source,
+            max_samples=max_samples,
+            library=library,
+            from_huggingface=from_huggingface,
+        )
     if key in ("humanevalpack",):
         return HumanEvalPackDataset(
-            data_source=data_source, max_samples=max_samples, language=language
+            data_source=data_source,
+            max_samples=max_samples,
+            language=language,
+            from_huggingface=from_huggingface,
         )
     raise ValueError(f"Unknown dataset '{name}'. Choose from {DATASET_NAMES}.")
 

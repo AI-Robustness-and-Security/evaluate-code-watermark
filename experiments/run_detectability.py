@@ -18,9 +18,13 @@ RQ2: detectability — clean detection and robustness-under-edits.
 Modes via --attack:
   none            clean WM vs unWM detection scores → TPR/F1 stubs
   word_deletion   apply WordDeletion before detect
-  (future)        additional code-oriented editors
 
-Note: EXPEdit / ITSEdit detectors can be slow; GoF detectors are out of scope for this stub.
+Detectors via --detector:
+  native   watermark.detect_watermark (default)
+  gof      GoF tests on continuous SynthID pivots (He et al., NeurIPS 2025)
+
+EXPEdit / ITSEdit: native detectors can be slow; GoF pivot export is stubbed
+until token-level Y / ITS stats are wired (see detection/gof/adapter.py).
 """
 
 from __future__ import annotations
@@ -28,6 +32,8 @@ from __future__ import annotations
 import argparse
 from typing import List
 
+from detection.gof.adapter import DEFAULT_GOF_TESTS, GOF_STUB_ALGORITHMS, GOF_SUPPORTED_ALGORITHMS
+from detection.gof.wrapper import WatermarkWithGoFDetection
 from evaluation.pipelines.detection import (
     DetectionPipelineReturnType,
     UnWatermarkedTextDetectionPipeline,
@@ -46,6 +52,7 @@ from experiments.common import (
 )
 
 ATTACK_CHOICES = ["none", "word_deletion"]
+DETECTOR_CHOICES = ["native", "gof"]
 
 
 def build_attack_editors(attack: str, deletion_ratio: float) -> List[TextEditor]:
@@ -58,6 +65,30 @@ def build_attack_editors(attack: str, deletion_ratio: float) -> List[TextEditor]
     raise ValueError(f"Unknown attack '{attack}'. Choose from {ATTACK_CHOICES}.")
 
 
+def maybe_wrap_gof(watermark, args: argparse.Namespace):
+    if args.detector == "native":
+        return watermark
+    if args.algorithm in GOF_STUB_ALGORITHMS:
+        raise NotImplementedError(
+            f"GoF for {args.algorithm} needs token-level pivot export "
+            "(see GoF-for-Watermark-Detection Gumbel&Transform / ITSEdit). "
+            "Use --detector native for now, or --algorithm SynthID with "
+            "g_distribution=uniform."
+        )
+    if args.algorithm not in GOF_SUPPORTED_ALGORITHMS:
+        raise ValueError(
+            f"--detector gof is only supported for {sorted(GOF_SUPPORTED_ALGORITHMS)} "
+            f"in this pass (got {args.algorithm}). "
+            "KGW/SWEET/Unbiased/PF: use --detector native."
+        )
+    return WatermarkWithGoFDetection(
+        watermark,
+        test_name=args.gof_test,
+        alpha=args.gof_alpha,
+        max_tokens=args.gof_max_tokens,
+    )
+
+
 def run_detectability(args: argparse.Namespace) -> dict:
     dataset = load_dataset(
         args.dataset,
@@ -65,11 +96,13 @@ def run_detectability(args: argparse.Namespace) -> dict:
         max_samples=args.max_samples,
         language=args.language,
         library=args.library,
+        from_huggingface=args.from_huggingface,
     )
     transformers_config = load_code_model(
         args.model, device=args.device, max_new_tokens=args.max_new_tokens
     )
     watermark = load_watermark(args.algorithm, transformers_config, args.config_path)
+    watermark = maybe_wrap_gof(watermark, args)
 
     attack_editors = build_attack_editors(args.attack, args.deletion_ratio)
 
@@ -79,7 +112,6 @@ def run_detectability(args: argparse.Namespace) -> dict:
         show_progress=True,
         return_type=DetectionPipelineReturnType.SCORES,
     )
-    # Code benchmarks have no natural texts; compare against generated unwatermarked.
     unwm_pipeline = UnWatermarkedTextDetectionPipeline(
         dataset=dataset,
         text_editor_list=attack_editors,
@@ -103,13 +135,18 @@ def run_detectability(args: argparse.Namespace) -> dict:
         "rq": "RQ2",
         "mode": mode,
         "attack": args.attack,
+        "detector": args.detector,
+        "gof_test": args.gof_test if args.detector == "gof" else None,
+        "gof_alpha": args.gof_alpha if args.detector == "gof" else None,
         "algorithm": args.algorithm,
         "dataset": args.dataset,
         "model": args.model,
         "max_samples": args.max_samples,
         "metrics": metrics,
         "notes": (
-            "EXPEdit/ITSEdit detectors may be slow; future work may add GoF detectors. "
+            "Native: method-specific detect_watermark. "
+            "GoF: continuous SynthID pivots + Irwin–Hall PIT + StatisticalTests. "
+            "EXPEdit/ITSEdit GoF pivot hooks are follow-ups. "
             "AUROC can be computed from raw scores in a follow-up sweep."
         ),
         "wm_scores": wm_scores,
@@ -117,7 +154,8 @@ def run_detectability(args: argparse.Namespace) -> dict:
     }
 
     out_dir = ensure_output_dir(f"{args.output_dir}/detectability/{mode}")
-    out_path = out_dir / f"{args.algorithm}_{args.dataset}_{args.attack}.json"
+    det_tag = args.detector if args.detector == "native" else f"gof-{args.gof_test}"
+    out_path = out_dir / f"{args.algorithm}_{args.dataset}_{args.attack}_{det_tag}.json"
     write_json(out_path, payload)
     print(f"Wrote {out_path}")
     print(metrics)
@@ -126,7 +164,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="RQ2: clean detectability and robustness-under-edits stub."
+        description="RQ2: clean detectability and robustness-under-edits."
     )
     add_shared_args(parser)
     parser.add_argument(
@@ -141,6 +179,31 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.1,
         help="WordDeletion ratio when --attack word_deletion.",
+    )
+    parser.add_argument(
+        "--detector",
+        type=str,
+        default="native",
+        choices=DETECTOR_CHOICES,
+        help="native watermark detector or GoF (SynthID continuous).",
+    )
+    parser.add_argument(
+        "--gof_test",
+        type=str,
+        default="kuiper",
+        help=f"GoF test name when --detector gof. Suggested: {list(DEFAULT_GOF_TESTS)}.",
+    )
+    parser.add_argument(
+        "--gof_alpha",
+        type=float,
+        default=0.01,
+        help="Type-I level for GoF critical values (default 0.01).",
+    )
+    parser.add_argument(
+        "--gof_max_tokens",
+        type=int,
+        default=None,
+        help="Optional truncate pivots to this many tokens before GoF.",
     )
     parser.add_argument("--rule", type=str, default="best", choices=["best", "target_fpr"])
     parser.add_argument("--target_fpr", type=float, default=0.01)

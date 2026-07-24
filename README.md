@@ -1,7 +1,8 @@
 # Evaluate Code Watermark
 
-Scaffold for evaluating text watermarks on **code generation**, adapted from [MarkLLM](https://github.com/THU-BPM/MarkLLM). The goal is to measure how well watermarking methods preserve functional correctness (Pass@k), remain detectable (including under edits), behave under code-specific conditions, and stay practical. The focus will be on Distortion-free watermarks and how they behave on code watermarking.
+Scaffold for evaluating text watermarks on **code generation**, adapted from [MarkLLM](https://github.com/THU-BPM/MarkLLM). The goal is to measure how well watermarking methods preserve functional correctness (Pass@k), remain detectable (including under edits), behave under code-specific conditions, and stay practical. The focus is on distortion-free watermarks for code.
 
+Dataset field packing is checked against [code-watermark](../code-watermark) `lm_eval` task APIs. GoF detection follows [GoF-for-Watermark-Detection](../GoF-for-Watermark-Detection) (He et al., NeurIPS 2025).
 
 ## Algorithms
 
@@ -35,66 +36,72 @@ cd evaluate-code-watermark
 pip install -r requirements.txt
 ```
 
-**EXPEdit / ITSEdit:** these methods rely on Cython extensions under their packages. After installing requirements (includes `Cython`), build the extensions from each algorithm directory if imports fail (see MarkLLM docs / package `setup` or `*.pyx` build steps).
+**EXPEdit / ITSEdit:** build Cython extensions under those packages if imports fail.
 
-## Datasets
+**GoF:** needs `numpy` and `scipy` (listed in `requirements.txt`).
 
-| Loader | Local path | Source |
-|---|---|---|
-| `HumanEvalDataset` | `dataset/human_eval/test.jsonl` (**bundled**) | OpenAI HumanEval |
-| `MBPPDataset` | `dataset/mbpp/mbpp.jsonl` | HuggingFace `google-research-datasets/mbpp` (sanitized) |
-| `DS1000Dataset` | `dataset/ds1000/ds1000.jsonl` | HuggingFace `xlangai/DS-1000` |
-| `HumanEvalPackDataset` | `dataset/humanevalpack/humanevalpack.jsonl` | HuggingFace `bigcode/humanevalpack` |
+## SynthID: continuous vs discrete g-values
 
-`dataset/c4/` is kept for MarkLLM-style smoke tests. Place downloaded JSON/JSONL into the placeholder dirs (`dataset/mbpp/`, `dataset/ds1000/`, `dataset/humanevalpack/`); loaders raise a clear `FileNotFoundError` until data is present. They do **not** auto-download corpora.
+Default config uses **continuous** SynthID (`"g_distribution": "uniform"`) so g-values are U[0,1] per tournament layer, matching the GoF paper. Set `"g_distribution": "bernoulli"` for MarkLLM-style discrete Bernoulli(0.5) g-values.
 
-Example export with `datasets`:
+`SynthID.get_pivotal(text)` returns mean-over-depth pivots for GoF. Native `mean` / `weighted_mean` detectors still work; thresholds may need retuning for continuous g-values.
 
-```python
-from datasets import load_dataset
-# MBPP sanitized → write JSONL under dataset/mbpp/mbpp.jsonl
-# DS-1000 → dataset/ds1000/ds1000.jsonl
-# HumanEvalPack → dataset/humanevalpack/humanevalpack.jsonl
-```
+## Datasets and Pass@k judging
+
+| Loader | Local path | `eval_mode` | Judging |
+|---|---|---|---|
+| `HumanEvalDataset` | `dataset/human_eval/test.jsonl` (bundled) | `humaneval_check` | `test` + `check(entry_point)` |
+| `MBPPDataset` | `dataset/mbpp/mbpp.jsonl` | `mbpp_asserts` | assert lines only (no `check`) |
+| `DS1000Dataset` | `dataset/ds1000/ds1000.jsonl` | `ds1000_harness` | stub — needs official harness |
+| `HumanEvalPackDataset` | `dataset/humanevalpack/humanevalpack.jsonl` | `humanevalpack` | skip double-`check` if present |
+
+Use `--from_huggingface` on experiment scripts to download once via `datasets` when local JSONL is missing. Contract helpers live in `evaluation/tools/dataset_contract_check.py` (golden strings mirror code-watermark `get_reference`).
 
 ## Experiments (RQ stubs)
 
 Run from `evaluate-code-watermark/` (scripts `chdir` to the project root).
 
-Shared flags: `--algorithm`, `--dataset` (`humaneval`|`mbpp`|`ds1000`|`humanevalpack`), `--model`, `--device`, `--max_samples`, `--output_dir`, plus `--language` / `--library` where relevant.
+Shared flags: `--algorithm`, `--dataset`, `--model`, `--device`, `--max_samples`, `--output_dir`, `--from_huggingface`, plus `--language` / `--library` where relevant.
 
 ```bash
 # RQ1 — Pass@k (quality)
 python -m experiments.run_quality --algorithm KGW --dataset humaneval --max_samples 5
 
-# RQ2 — clean detectability
+# RQ2 — clean detectability (native detector)
 python -m experiments.run_detectability --algorithm KGW --dataset humaneval --attack none --max_samples 5
 
 # RQ2 — robustness under edits
 python -m experiments.run_detectability --algorithm KGW --dataset humaneval --attack word_deletion --max_samples 5
 
+# RQ2 — GoF detector on continuous SynthID
+python -m experiments.run_detectability \
+  --algorithm SynthID --dataset humaneval --attack none \
+  --detector gof --gof_test kuiper --gof_alpha 0.01 --max_samples 5
+
 # RQ3 — length / entropy vs detection
 python -m experiments.run_mechanism --algorithm KGW --dataset humaneval --max_samples 5
 
-# RQ4 — wall-clock practicality (+ deployment checklist)
-# We may not need this experiments. We could present a table
-# that contains whether this algorithm reqires training or
-# take extra detection time.
+# RQ4 — wall-clock practicality
 python -m experiments.run_practicality --algorithm KGW --dataset humaneval --max_samples 3
-
-# or time all kept algorithms.
-# Same comments as above.
-python -m experiments.run_practicality --all_algorithms --dataset humaneval --max_samples 3
 ```
 
-Outputs land under `outputs/quality/`, `outputs/detectability/{clean,robustness}/`, `outputs/mechanism/`, and `outputs/practicality/`.
+GoF CLI: `--detector native|gof`, `--gof_test` (e.g. `kuiper`, `phi_divergence`, `sum_based`), `--gof_alpha` (default `0.01`). GoF is wired for **SynthID** only in this pass; EXPEdit/ITSEdit need pivot export (stubs raise `NotImplementedError`).
 
-**RQ map:** RQ1 quality · RQ2 detectability (+ robustness via `--attack`) · RQ3 mechanism · RQ4 practicality.
+Outputs: `outputs/quality/`, `outputs/detectability/{clean,robustness}/`, `outputs/mechanism/`, `outputs/practicality/`.
+
+**RQ map:** RQ1 quality · RQ2 detectability (+ robustness via `--attack`, GoF via `--detector`) · RQ3 mechanism · RQ4 practicality.
+
+## Smoke tests
+
+```bash
+python -m unittest test.test_dataset_contracts -v
+```
 
 ## Layout
 
 - `watermark/` — seven algorithms + `AutoWatermark` / `AutoConfig`
-- `evaluation/` — datasets, detection & quality pipelines, editors/analyzers
+- `detection/gof/` — GoF `detect_utils`, Irwin–Hall PIT, `GoFDetector` adapter
+- `evaluation/` — datasets, pipelines, editors/analyzers, contract checks
 - `experiments/` — RQ entrypoints (`common.py`, `run_*.py`)
 - `visualize/`, `font/` — MarkLLM visualization assets
 - `config/` — per-algorithm JSON configs
@@ -102,4 +109,4 @@ Outputs land under `outputs/quality/`, `outputs/detectability/{clean,robustness}
 
 ## Status
 
-End-to-end pipelines (large sweeps, GoF detectors, full HF corpus ingestion) are still WIP—these scripts are runnable stubs, not production benchmark runners.
+Runnable stubs for the paper pipeline. Full sweeps, DS-1000 harness grading, multi-language HumanEvalPack sandboxes, and EXPEdit/ITSEdit GoF pivots are follow-ups.

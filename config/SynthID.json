@@ -9,6 +9,8 @@
     "sampling_table_size": 65536,
     "sampling_table_seed": 0,
     "watermark_mode": "non-distortionary",
+    "g_distribution": "uniform",
+    "repeat_mask": 0,
     "num_leaves": 2,
     "context_history_size": 1024,
     "detector_type": "mean",

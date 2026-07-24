@@ -13,3 +13,6 @@ sentence-transformers
 networkx
 translate
 tiktoken
+numpy
+scipy
+tqdm

@@ -222,30 +222,99 @@ class BERTScoreCalculator(ReferencedTextQualityAnalyzer):
 
 
 class PassOrNotJudger(ReferencedTextQualityAnalyzer):
-    """Pass or not judger for text quality analysis."""
+    """
+    Pass/fail judger for code benchmarks.
+
+    Dispatches on reference['eval_mode']:
+      humaneval_check  — prompt + completion + test + check(entry_point)
+      mbpp_asserts     — prompt + completion + assert lines (no check())
+      humanevalpack    — prompt + completion + test; skip appended check if already present
+      ds1000_harness   — stub (raises NotImplementedError)
+    """
+
     def __init__(self) -> None:
         pass
 
-    def _check_correctness(self, prompt: str, completion: str, test: str, entry_point: str):
-        """Check the correctness of the code.""" 
+    def _check_humaneval(self, prompt: str, completion: str, test: str, entry_point: str) -> int:
         check_program = (
-            prompt + '\n' + completion + "\n" +
-            test + "\n" +
-            f"check({entry_point})"
+            prompt + "\n" + completion + "\n" + test + "\n" + f"check({entry_point})"
         )
-        # print(check_program)
         try:
             exec_globals = {}
             exec(check_program, exec_globals)
             return 1
-        except BaseException as e:
+        except BaseException:
             return 0
+
+    def _check_mbpp_asserts(self, prompt: str, completion: str, test: str) -> int:
+        # code-watermark / HF code_eval: reference is assert lines only.
+        # Completions are typically full programs; try completion+asserts, then prompt+completion+asserts.
+        candidates = [
+            completion + "\n" + test,
+            prompt + "\n" + completion + "\n" + test,
+        ]
+        for program in candidates:
+            try:
+                exec_globals = {}
+                exec(program, exec_globals)
+                return 1
+            except BaseException:
+                continue
+        return 0
+
+    def _check_humanevalpack(
+        self, prompt: str, completion: str, test: str, entry_point: str
+    ) -> int:
+        # Pack tests often already include check(...); avoid double-append.
+        if "check(" in test:
+            check_program = prompt + "\n" + completion + "\n" + test
+        else:
+            check_program = (
+                prompt + "\n" + completion + "\n" + test + "\n" + f"check({entry_point})"
+            )
+        try:
+            exec_globals = {}
+            exec(check_program, exec_globals)
+            return 1
+        except BaseException:
+            return 0
+
+    def _check_correctness(self, prompt: str, completion: str, test: str, entry_point: str):
+        """Backward-compatible HumanEval-style check."""
+        return self._check_humaneval(prompt, completion, test, entry_point)
 
     def analyze(self, text: str, reference: dict):
         """Check if the text passes the correctness test."""
-        passed = self._check_correctness(reference['task'], text, reference['test'], reference['entry_point'])
-        return passed
-    
+        mode = reference.get("eval_mode", "humaneval_check")
+        task = reference["task"]
+        test = reference["test"]
+        entry_point = reference.get("entry_point", "solution")
+
+        if mode == "humaneval_check":
+            return self._check_humaneval(task, text, test, entry_point)
+        if mode == "mbpp_asserts":
+            return self._check_mbpp_asserts(task, text, test)
+        if mode == "humanevalpack":
+            return self._check_humanevalpack(task, text, test, entry_point)
+        if mode == "ds1000_harness":
+            raise NotImplementedError(
+                "DS-1000 grading uses the official problem.test(generation) harness "
+                "(see code-watermark/lm_eval/tasks/ds1000.py). "
+                "Wire DS1000Judger before using PassOrNotJudger on ds1000_harness refs."
+            )
+        raise ValueError(f"Unknown eval_mode: {mode!r}")
+
+
+class DS1000Judger(ReferencedTextQualityAnalyzer):
+    """Stub for DS-1000 harness-based grading (code-watermark / HKUNLP)."""
+
+    def analyze(self, text: str, reference: dict):
+        raise NotImplementedError(
+            "DS1000Judger is a stub. Implement via the DS-1000 problem harness "
+            "(reference_code lookup + problem.test(gen)) as in "
+            "code-watermark/lm_eval/tasks/ds1000.py. "
+            f"Got task_id={reference.get('task_id')}, library={reference.get('library')}."
+        ) 
 
 class GPTTextDiscriminator(ExternalDiscriminatorTextQualityAnalyzer):
     """GPT text discriminator for text quality analysis."""
