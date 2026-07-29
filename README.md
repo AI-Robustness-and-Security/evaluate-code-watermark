@@ -2,7 +2,7 @@
 
 Scaffold for evaluating text watermarks on **code generation**, adapted from [MarkLLM](https://github.com/THU-BPM/MarkLLM). The goal is to measure how well watermarking methods preserve functional correctness (Pass@k), remain detectable (including under edits), behave under code-specific conditions, and stay practical. The focus is on distortion-free watermarks for code.
 
-Dataset field packing is checked against [code-watermark](../code-watermark) `lm_eval` task APIs. GoF detection follows [GoF-for-Watermark-Detection](../GoF-for-Watermark-Detection) (He et al., NeurIPS 2025).
+Dataset field packing is checked against [code-watermark](https://github.com/TimeLovercc/code-watermark) `lm_eval` task APIs. GoF detection follows [GoF-for-Watermark-Detection](https://github.com/hwq0726/GoF-for-Watermark-Detection) (He et al., NeurIPS 2025).
 
 ## Algorithms
 
