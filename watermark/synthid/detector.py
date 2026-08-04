@@ -69,9 +69,11 @@ class MeanDetector(SynthIDDetector):
         """
         watermarking_depth = g_values.shape[-1]
         num_unmasked = np.sum(mask, axis=1)  # shape [batch_size]
-        return np.sum(g_values * np.expand_dims(mask, 2), axis=(1, 2)) / (
-                watermarking_depth * num_unmasked
-        )
+        # Empty / fully-masked sequences: return H0-neutral mean (0.5).
+        denom = watermarking_depth * np.maximum(num_unmasked, 1)
+        scores = np.sum(g_values * np.expand_dims(mask, 2), axis=(1, 2)) / denom
+        scores = np.where(num_unmasked > 0, scores, 0.5)
+        return scores
     
 
 class WeightedMeanDetector(SynthIDDetector):

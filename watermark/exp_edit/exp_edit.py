@@ -150,8 +150,12 @@ class EXPEdit(BaseWatermark):
         return watermarked_text
 
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
-        """Detect watermark in the text."""
+        """Detect watermark in the text.
 
+        Returns a higher-is-watermarked ``score`` (= ``-log(p_value)``) for ROC /
+        dynamic-threshold metrics. The raw p-value is in ``p_value``; the boolean
+        decision still uses ``p_value < p_threshold``.
+        """
         encoded_text = self.config.generation_tokenizer.encode(text, return_tensors='pt', add_special_tokens=False).numpy()[0]
 
         test_result, _ = self.utils.one_run(encoded_text, self.utils.xi.numpy())
@@ -166,16 +170,21 @@ class EXPEdit(BaseWatermark):
             p_val += null_result <= test_result
             print(f"round: {i + 1}, good: {null_result > test_result}")
 
-        p_val = (p_val + 1.0) / (self.config.n_runs + 1.0)
+        p_val = float((p_val + 1.0) / (self.config.n_runs + 1.0))
 
-        # Determine if the computed score exceeds the threshold for watermarking
+        # Determine if the p-value indicates a watermark
         is_watermarked = p_val < self.config.p_threshold
+        score = -log(max(p_val, 1e-300))
 
         # Return results based on the `return_dict` flag
         if return_dict:
-            return {"is_watermarked": is_watermarked, "score": p_val}
+            return {
+                "is_watermarked": bool(is_watermarked),
+                "score": float(score),
+                "p_value": p_val,
+            }
         else:
-            return (is_watermarked, p_val)
+            return (is_watermarked, score)
 
     def get_data_for_visualization(self, text: str, *args, **kwargs):
         """Get data for visualization."""

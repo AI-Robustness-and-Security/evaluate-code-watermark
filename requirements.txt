@@ -1,5 +1,6 @@
 transformers
 datasets
+evaluate
 nltk
 jieba
 accelerate

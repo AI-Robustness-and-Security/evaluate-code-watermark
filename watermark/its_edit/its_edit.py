@@ -225,7 +225,12 @@ class ITSEdit(BaseWatermark):
         return levenshtein(tokens.numpy(),xi.squeeze().numpy(),gamma)
     
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
-        """Detect watermark in the text."""
+        """Detect watermark in the text.
+
+        Returns a higher-is-watermarked ``score`` (= ``-log(p_value)``) for ROC /
+        dynamic-threshold metrics. The raw p-value is in ``p_value``; the boolean
+        decision still uses ``p_value <= p_threshold``.
+        """
         torch.manual_seed(self.config.key)
         seeds = torch.randint(2**32, (self.config.sequence_length,))
         encoded_text = self.config.generation_tokenizer.encode(text, return_tensors='pt', truncation=True,max_length=2048)[0]
@@ -246,10 +251,17 @@ class ITSEdit(BaseWatermark):
                                              test_stat,
                                              n_runs=self.config.n_runs,)
         pval_watermark = test(encoded_text, seeds[0])
+        p_val = float(pval_watermark.item() if hasattr(pval_watermark, "item") else pval_watermark)
+        is_watermarked = bool(p_val <= self.config.p_threshold)
+        score = -log(max(p_val, 1e-300))
         if return_dict:
-            return {"is_watermarked": (pval_watermark<=self.config.p_threshold).item(), "score": pval_watermark.item()}
+            return {
+                "is_watermarked": is_watermarked,
+                "score": float(score),
+                "p_value": p_val,
+            }
         else:
-            return ((pval_watermark<=self.config.p_threshold).item(), pval_watermark.item())
+            return (is_watermarked, score)
     
     def get_data_for_visualization(self, text: str, *args, **kwargs):
         """Get data for visualization."""

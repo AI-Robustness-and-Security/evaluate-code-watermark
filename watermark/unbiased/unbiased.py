@@ -24,7 +24,7 @@ import numpy.typing as npt
 import random
 from typing import Tuple, Union
 import torch.nn.functional as F
-from math import sqrt
+from math import log, sqrt
 from functools import partial
 from ..base import BaseWatermark, BaseConfig
 from utils.utils import load_config_file
@@ -298,8 +298,9 @@ class UnbiasedUtils:
         unclipped_scores = torch.gather(llr, -1, labels.unsqueeze(-1)).squeeze(-1)
         ## shape = (batch_size, seq_len - prefix_length, query_size)
         scores = torch.clamp(unclipped_scores.unsqueeze(-1), min_llr, max_llr)
-        scores = np.array(scores[0].cpu())
-        labels = np.array(labels[0].cpu())
+        # Cast before numpy: model logits may be bfloat16/float16 (numpy lacks bf16).
+        scores = scores[0].detach().float().cpu().numpy()
+        labels = labels[0].detach().cpu().numpy()
         
         # Step 5: Choose the best index for grid search
         sum_scores = np.sum(scores, axis=0)
@@ -396,25 +397,37 @@ class UnbiasedWatermark(BaseWatermark):
         return watermarked_text
     
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
-        """Detect watermark in the text."""
-        
+        """Detect watermark in the text.
+
+        Returns a higher-is-watermarked ``score`` (= ``-log(p_value)``) for ROC /
+        dynamic-threshold metrics. The raw p-value is in ``p_value``; the boolean
+        decision still uses ``p_value < p_threshold``.
+        """
         # Set the state indicator to 1 for detection
         self.utils.state_indicator = 1
         
-        # Compute z-score using a utility method
+        # Theorem-9 style p-value (lower = more watermarked)
         p_val, _ = self.utils.score_sequence(text)
+        p_val = float(p_val)
         
-        # Determine if the z-score indicates a watermark
+        # Determine if the p-value indicates a watermark
         is_watermarked = p_val < self.config.p_threshold
 
         # Clear the history
         self.utils.cc_history.clear()
 
+        # Higher-is-WM statistic for RQ2 / AUROC (avoid log(0))
+        score = -log(max(p_val, 1e-300))
+
         # Return results based on the return_dict flag
         if return_dict:
-            return {"is_watermarked": is_watermarked, "score": p_val}
+            return {
+                "is_watermarked": bool(is_watermarked),
+                "score": float(score),
+                "p_value": p_val,
+            }
         else:
-            return (is_watermarked, p_val)
+            return (is_watermarked, score)
         
     def get_data_for_visualization(self, text: str, *args, **kwargs) -> tuple[list[str], list[int]]:
         """Get data for visualization."""

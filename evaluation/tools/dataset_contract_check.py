@@ -59,9 +59,16 @@ def assert_mbpp_reference_matches_code_watermark(
 
 
 # Minimal golden records for unit tests (shapes only; not full HumanEval bodies).
+# HumanEval prompt keeps >>> doctests (code-watermark does not trim them).
 GOLDEN_HUMANEVAL = {
     "task_id": "HumanEval/0",
-    "prompt": "def add(a, b):\n    \"\"\"Add two numbers.\"\"\"\n",
+    "prompt": (
+        "def add(a, b):\n"
+        '    """Add two numbers.\n'
+        "    >>> add(1, 2)\n"
+        "    3\n"
+        '    """\n'
+    ),
     "canonical_solution": "    return a + b\n",
     "test": "\ndef check(candidate):\n    assert candidate(1, 2) == 3\n",
     "entry_point": "add",
@@ -72,6 +79,43 @@ GOLDEN_MBPP = {
     "text": "Write a function to add two numbers.",
     "code": "def add(a, b):\n    return a + b\n",
     "test_list": ["assert add(1, 2) == 3", "assert add(0, 0) == 0"],
+}
+
+GOLDEN_MBPP_TRAIN = [
+    {
+        "task_id": 100,
+        "text": "Write a function to multiply.",
+        "code": "def mul(a, b):\n    return a * b\n",
+        "test_list": ["assert mul(2, 3) == 6"],
+    },
+    {
+        "task_id": 101,
+        "text": "Write a function to subtract.",
+        "code": "def sub(a, b):\n    return a - b\n",
+        "test_list": ["assert sub(3, 1) == 2"],
+    },
+    {
+        "task_id": 102,
+        "text": "Write a function to negate.",
+        "code": "def neg(a):\n    return -a\n",
+        "test_list": ["assert neg(1) == -1"],
+    },
+]
+
+GOLDEN_MBPP_493 = {
+    "task_id": 493,
+    "text": "Special-cased MBPP target tests.",
+    "code": "def foo():\n    return 1\n",
+    "test_list": ["assert foo() == 0", "assert foo() == 1", "assert foo() == 2"],
+}
+
+GOLDEN_HUMANEVALPACK = {
+    "task_id": "Python/0",
+    "language": "python",
+    "instruction": "Write a Python function that adds two numbers.",
+    "prompt": "def add(a, b):\n    \"\"\"Add two numbers.\"\"\"\n",
+    "test": "\ndef check(candidate):\n    assert candidate(1, 2) == 3\n",
+    "entry_point": "add",
 }
 
 

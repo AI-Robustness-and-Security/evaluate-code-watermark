@@ -15,6 +15,8 @@
 """
 RQ2: detectability — clean detection and robustness-under-edits.
 
+Reuses the shared generation cache with RQ1 (generate-on-miss if needed).
+
 Modes via --attack:
   none            clean WM vs unWM detection scores → TPR/F1 stubs
   word_deletion   apply WordDeletion before detect
@@ -22,25 +24,22 @@ Modes via --attack:
 Detectors via --detector:
   native   watermark.detect_watermark (default)
   gof      GoF tests on continuous SynthID pivots (He et al., NeurIPS 2025)
-
-EXPEdit / ITSEdit: native detectors can be slow; GoF pivot export is stubbed
-until token-level Y / ITS stats are wired (see detection/gof/adapter.py).
 """
 
 from __future__ import annotations
 
 import argparse
-from typing import List
+import random
+from typing import List, Optional
+
+import numpy as np
+import torch
+from tqdm import tqdm
 
 from detection.gof.adapter import DEFAULT_GOF_TESTS, GOF_STUB_ALGORITHMS, GOF_SUPPORTED_ALGORITHMS
 from detection.gof.wrapper import WatermarkWithGoFDetection
-from evaluation.pipelines.detection import (
-    DetectionPipelineReturnType,
-    UnWatermarkedTextDetectionPipeline,
-    WatermarkedTextDetectionPipeline,
-)
-from evaluation.tools.success_rate_calculator import DynamicThresholdSuccessRateCalculator
-from evaluation.tools.text_editor import TextEditor, TruncateTaskTextEditor, WordDeletion
+from evaluation.tools.success_rate_calculator import compute_rq2_metrics
+from evaluation.tools.text_editor import TextEditor, WordDeletion
 from experiments.common import (
     add_shared_args,
     chdir_project_root,
@@ -48,15 +47,47 @@ from experiments.common import (
     load_code_model,
     load_dataset,
     load_watermark,
+    resolve_dtype_name,
     write_json,
 )
+from experiments.generation_cache import build_cache_path, generate_or_load
 
 ATTACK_CHOICES = ["none", "word_deletion"]
 DETECTOR_CHOICES = ["native", "gof"]
 
 
+def _detection_stat(result: dict) -> float:
+    """Higher-is-watermarked statistic from detect_watermark return dict."""
+    return float(result["score"])
+
+
+def _native_fixed_threshold(watermark) -> tuple[float | None, str]:
+    """Read algorithm config threshold used for ``is_watermarked`` (if any)."""
+    cfg = getattr(watermark, "config", None)
+    if cfg is None:
+        return None, "none"
+    if hasattr(cfg, "z_threshold"):
+        return float(cfg.z_threshold), "z_threshold"
+    if hasattr(cfg, "p_threshold"):
+        # Unbiased / edit methods: decision is p < p_threshold; score is -log(p)
+        # for Unbiased. Report p_threshold for interpretability.
+        return float(cfg.p_threshold), "p_threshold"
+    if hasattr(cfg, "threshold"):
+        return float(cfg.threshold), "threshold"
+    return None, "none"
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 def build_attack_editors(attack: str, deletion_ratio: float) -> List[TextEditor]:
-    editors: List[TextEditor] = [TruncateTaskTextEditor()]
+    """Post-cache editors only (prompt already stripped in the generation cache)."""
+    editors: List[TextEditor] = []
     if attack == "none":
         return editors
     if attack == "word_deletion":
@@ -66,6 +97,12 @@ def build_attack_editors(attack: str, deletion_ratio: float) -> List[TextEditor]
 
 
 def maybe_wrap_gof(watermark, args: argparse.Namespace):
+    """Wrap watermark for GoF scoring.
+
+    Detector choice only changes the scoring API. Generation and the model
+    stay on the device/dtype from load_code_model (GPU + bfloat16 by default);
+    --detector native does not force CPU or float32.
+    """
     if args.detector == "native":
         return watermark
     if args.algorithm in GOF_STUB_ALGORITHMS:
@@ -89,7 +126,47 @@ def maybe_wrap_gof(watermark, args: argparse.Namespace):
     )
 
 
+def _select_texts(samples: List[str], detect_sample_index: Optional[int]) -> List[str]:
+    if detect_sample_index is None:
+        return list(samples)
+    if detect_sample_index < 0 or detect_sample_index >= len(samples):
+        raise ValueError(
+            f"--detect_sample_index {detect_sample_index} out of range "
+            f"for n_samples={len(samples)}"
+        )
+    return [samples[detect_sample_index]]
+
+
+def _score_texts(
+    watermark, texts: List[str], editors: List[TextEditor], prompt: str
+) -> tuple[List[float], List[bool]]:
+    """Score cached completions; prepend prompt so n-gram detectors see full text.
+
+    The generation cache stores post-edited completions only (prompt stripped).
+    MarkLLM SynthID typically scores the full decoded string (prompt + continuation).
+    Re-attaching the prompt restores n-gram context and avoids seq_len < ngram_len
+    crashes on tiny completions such as ``pass``.
+
+    Returns higher-is-WM scores and native ``is_watermarked`` decisions.
+    """
+    scores: List[float] = []
+    decisions: List[bool] = []
+    for text in texts:
+        edited = text
+        for editor in editors:
+            edited = editor.edit(edited, prompt)
+        if prompt and not edited.startswith(prompt):
+            detect_text = prompt + edited
+        else:
+            detect_text = edited
+        result = watermark.detect_watermark(detect_text, return_dict=True)
+        scores.append(_detection_stat(result))
+        decisions.append(bool(result["is_watermarked"]))
+    return scores, decisions
+
+
 def run_detectability(args: argparse.Namespace) -> dict:
+    set_seed(args.seed)
     dataset = load_dataset(
         args.dataset,
         data_source=args.data_source,
@@ -97,38 +174,79 @@ def run_detectability(args: argparse.Namespace) -> dict:
         language=args.language,
         library=args.library,
         from_huggingface=args.from_huggingface,
+        mbpp_zero_shot=args.mbpp_zero_shot,
     )
     transformers_config = load_code_model(
-        args.model, device=args.device, max_new_tokens=args.max_new_tokens
+        args.model,
+        device=args.device,
+        max_new_tokens=args.max_new_tokens,
+        temperature=args.temperature,
+        dtype=args.dtype,
     )
     watermark = load_watermark(args.algorithm, transformers_config, args.config_path)
-    watermark = maybe_wrap_gof(watermark, args)
 
+    cache = generate_or_load(
+        watermark=watermark,
+        dataset=dataset,
+        algorithm=args.algorithm,
+        dataset_name=args.dataset,
+        model=args.model,
+        n_samples=args.n_samples,
+        output_dir=args.output_dir,
+        generations_path=args.generations_path,
+        reuse_generations=args.reuse_generations and not args.force_regenerate,
+        force_regenerate=args.force_regenerate,
+        seed=args.seed,
+        max_new_tokens=args.max_new_tokens,
+        config_path=args.config_path,
+        temperature=args.temperature,
+        dtype=resolve_dtype_name(args.dtype, args.device),
+    )
+    gens_path = build_cache_path(
+        args.output_dir,
+        args.algorithm,
+        args.dataset,
+        args.model,
+        args.n_samples,
+        args.generations_path,
+    )
+
+    # Wrap for GoF after generation so cache uses native generate APIs
+    detect_watermark = maybe_wrap_gof(watermark, args)
     attack_editors = build_attack_editors(args.attack, args.deletion_ratio)
 
-    wm_pipeline = WatermarkedTextDetectionPipeline(
-        dataset=dataset,
-        text_editor_list=attack_editors,
-        show_progress=True,
-        return_type=DetectionPipelineReturnType.SCORES,
-    )
-    unwm_pipeline = UnWatermarkedTextDetectionPipeline(
-        dataset=dataset,
-        text_editor_list=attack_editors,
-        text_source_mode="generated",
-        show_progress=True,
-        return_type=DetectionPipelineReturnType.SCORES,
-    )
+    wm_scores: List[float] = []
+    unwm_scores: List[float] = []
+    wm_decisions: List[bool] = []
+    unwm_decisions: List[bool] = []
+    for task in tqdm(cache["tasks"], desc="Detecting", leave=True):
+        prompt = task["prompt"]
+        wm_texts = _select_texts(task["watermarked"], args.detect_sample_index)
+        unwm_texts = _select_texts(task["unwatermarked"], args.detect_sample_index)
+        s_wm, d_wm = _score_texts(detect_watermark, wm_texts, attack_editors, prompt)
+        s_un, d_un = _score_texts(detect_watermark, unwm_texts, attack_editors, prompt)
+        wm_scores.extend(s_wm)
+        unwm_scores.extend(s_un)
+        wm_decisions.extend(d_wm)
+        unwm_decisions.extend(d_un)
 
-    wm_scores = wm_pipeline.evaluate(watermark)
-    unwm_scores = unwm_pipeline.evaluate(watermark)
-
-    calculator = DynamicThresholdSuccessRateCalculator(
-        labels=["TPR", "F1", "FPR", "ACC"],
-        rule=args.rule,
+    # Fixed-threshold metadata from the underlying (unwrapped) watermark config
+    fixed_thr, thr_source = _native_fixed_threshold(watermark)
+    metrics = compute_rq2_metrics(
+        wm_scores,
+        unwm_scores,
+        wm_decisions,
+        unwm_decisions,
         target_fpr=args.target_fpr,
+        fixed_threshold=fixed_thr,
+        fixed_threshold_source=thr_source,
     )
-    metrics = calculator.calculate(wm_scores, unwm_scores)
+    # Optional headline: which dynamic rule the user asked to emphasize
+    metrics["primary_rule"] = args.rule
+    if args.rule == "best":
+        metrics["primary"] = metrics["at_best_f1"]
+    else:
+        metrics["primary"] = metrics["at_target_fpr"]
 
     mode = "clean" if args.attack == "none" else "robustness"
     payload = {
@@ -142,15 +260,26 @@ def run_detectability(args: argparse.Namespace) -> dict:
         "dataset": args.dataset,
         "model": args.model,
         "max_samples": args.max_samples,
+        "n_samples": args.n_samples,
+        "detect_sample_index": args.detect_sample_index,
+        "rule": args.rule,
+        "target_fpr": args.target_fpr,
+        "generations_path": str(gens_path),
         "metrics": metrics,
         "notes": (
-            "Native: method-specific detect_watermark. "
-            "GoF: continuous SynthID pivots + Irwin–Hall PIT + StatisticalTests. "
-            "EXPEdit/ITSEdit GoF pivot hooks are follow-ups. "
-            "AUROC can be computed from raw scores in a follow-up sweep."
+            "Scores from shared generation cache (no re-generation). "
+            "score_polarity=higher_is_watermarked "
+            "(Unbiased/EXPEdit/ITSEdit use -log(p_value)). "
+            "Primary dynamic cut: TPR at FPR<=target_fpr (default). "
+            "at_best_f1 is an in-sample oracle reference only. "
+            "at_fixed_threshold uses each algorithm's config decision rule. "
+            "Use --detect_sample_index N for one sample per task. "
+            "GoF: continuous SynthID only in this pass."
         ),
         "wm_scores": wm_scores,
         "unwm_scores": unwm_scores,
+        "wm_decisions": wm_decisions,
+        "unwm_decisions": unwm_decisions,
     }
 
     out_dir = ensure_output_dir(f"{args.output_dir}/detectability/{mode}")
@@ -164,7 +293,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="RQ2: clean detectability and robustness-under-edits."
+        description="RQ2: clean detectability and robustness-under-edits (shared cache)."
     )
     add_shared_args(parser)
     parser.add_argument(
@@ -205,8 +334,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional truncate pivots to this many tokens before GoF.",
     )
-    parser.add_argument("--rule", type=str, default="best", choices=["best", "target_fpr"])
-    parser.add_argument("--target_fpr", type=float, default=0.01)
+    parser.add_argument(
+        "--detect_sample_index",
+        type=int,
+        default=None,
+        help="If set, only score this sample index per task; else score all n_samples.",
+    )
+    parser.add_argument(
+        "--rule",
+        type=str,
+        default="target_fpr",
+        choices=["best", "target_fpr"],
+        help=(
+            "Which dynamic cut to label as metrics.primary: "
+            "target_fpr (default, TPR at FPR<=--target_fpr) or best (in-sample F1 oracle)."
+        ),
+    )
+    parser.add_argument(
+        "--target_fpr",
+        type=float,
+        default=0.01,
+        help="Target false-positive rate for at_target_fpr metrics (default 0.01).",
+    )
     return parser
 
 

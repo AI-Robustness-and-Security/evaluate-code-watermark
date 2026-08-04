@@ -24,8 +24,12 @@
 from __future__ import annotations
 
 import json
+import logging
+import random
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 # eval_mode values consumed by PassOrNotJudger / CodeCorrectnessJudger
@@ -133,14 +137,14 @@ class C4Dataset(BaseDataset):
 
 class HumanEvalDataset(BaseDataset):
     """
-    HumanEval loader.
+    HumanEval loader (aligned with code-watermark lm_eval.tasks.humaneval).
 
     Expected raw fields (OpenAI HumanEval / HF openai_humaneval):
       task_id, prompt, canonical_solution, test, entry_point
 
-    code-watermark reference string:
-      "\\n" + test + "\\n" + f"check({entry_point})"
-    We keep test/entry_point split for PassOrNotJudger (eval_mode=humaneval_check).
+    Prompt: doc["prompt"].strip() (keeps full docstring including >>> doctests).
+    Reference for PassOrNotJudger: split test/entry_point (eval_mode=humaneval_check),
+    equivalent to code-watermark's "\\n"+test+"\\n"+f"check({entry_point})".
     """
 
     DEFAULT_PATH = "dataset/human_eval/test.jsonl"
@@ -182,14 +186,8 @@ class HumanEvalDataset(BaseDataset):
         for i, item in enumerate(_iter_json_or_jsonl(path)):
             if i >= self.max_samples:
                 break
-            prompt = item["prompt"]
-            if self.strip_prompt:
-                prompt = prompt.strip()
-            # MarkLLM-style doctest trim (optional; keeps signature + docstring start)
-            sections = prompt.split(">>>")
-            prompt = sections[0]
-            if len(sections) > 1:
-                prompt += '"""'
+            # Match code-watermark: strip only — do NOT trim >>> doctests.
+            prompt = item["prompt"].strip() if self.strip_prompt else item["prompt"]
 
             self.prompts.append(prompt)
             self.references.append(
@@ -206,19 +204,20 @@ class HumanEvalDataset(BaseDataset):
 
 class MBPPDataset(BaseDataset):
     """
-    MBPP loader.
+    MBPP loader (aligned with code-watermark lm_eval.tasks.mbpp).
 
     Expected raw fields (HF mbpp / sanitized):
       task_id, text, code, test_list (list of assert strings)
 
-    code-watermark:
-      get_prompt → few-shot InCoder-style docstring + tests (optional here)
-      get_reference → "\\n".join(test_list)  # NO check(fn)
+    Default: 3-shot InCoder-style prompts (few_shot=True). Train rows from
+    dataset/mbpp/mbpp_train.jsonl or HF train split; falls back to zero-shot
+    with a warning if train is unavailable.
 
-    eval_mode=mbpp_asserts — judger appends asserts only.
+    get_reference → "\\n".join(test_list)  # NO check(fn); eval_mode=mbpp_asserts
     """
 
     DEFAULT_PATH = "dataset/mbpp/mbpp.jsonl"
+    DEFAULT_TRAIN_PATH = "dataset/mbpp/mbpp_train.jsonl"
     HF_PATH = "mbpp"
     HF_NAME = "sanitized"
 
@@ -227,11 +226,13 @@ class MBPPDataset(BaseDataset):
         data_source: Optional[str] = None,
         max_samples: int = 200,
         from_huggingface: bool = False,
-        few_shot: bool = False,
+        few_shot: bool = True,
         few_shot_k: int = 3,
+        train_data_source: Optional[str] = None,
     ) -> None:
         super().__init__(max_samples)
         self.data_source = data_source or self.DEFAULT_PATH
+        self.train_data_source = train_data_source or self.DEFAULT_TRAIN_PATH
         self.from_huggingface = from_huggingface
         self.few_shot = few_shot
         self.few_shot_k = few_shot_k
@@ -248,13 +249,53 @@ class MBPPDataset(BaseDataset):
         test = ds["test"] if "test" in ds else ds[list(ds.keys())[0]]
         if "train" in ds:
             self._train_rows = [dict(r) for r in ds["train"]]
+            train_path = Path(self.DEFAULT_TRAIN_PATH)
+            if not train_path.is_file() and self._train_rows:
+                _write_jsonl(train_path, self._train_rows)
         return [dict(row) for row in test]
 
-    def _build_zeroshot_prompt(self, item: Dict[str, Any]) -> str:
-        text = item.get("text") or item.get("prompt") or item.get("description") or ""
-        test_list = item.get("test_list") or []
+    def _load_train_rows(self) -> None:
+        """Load few-shot train exemplars from local file or HF."""
+        if self._train_rows:
+            return
+        train_path = Path(self.train_data_source)
+        if train_path.is_file():
+            self._train_rows = list(_iter_json_or_jsonl(train_path))
+            return
+        if self.from_huggingface or self.few_shot:
+            try:
+                from datasets import load_dataset
+
+                try:
+                    ds = load_dataset(self.HF_PATH, self.HF_NAME)
+                except Exception:
+                    ds = load_dataset(self.HF_PATH)
+                if "train" in ds:
+                    self._train_rows = [dict(r) for r in ds["train"]]
+                    if self._train_rows and not train_path.is_file():
+                        _write_jsonl(train_path, self._train_rows)
+            except Exception as e:
+                logger.warning("Could not load MBPP train split for few-shot: %s", e)
+
+    @staticmethod
+    def _test_list_as_list(item: Dict[str, Any]) -> List[str]:
+        test_list = item.get("test_list")
+        if test_list is None and "test" in item:
+            t = item["test"]
+            return t.split("\n") if isinstance(t, str) else list(t)
         if isinstance(test_list, str):
-            tests_block = test_list
+            return test_list.split("\n")
+        if isinstance(test_list, list):
+            return test_list
+        raise KeyError(f"MBPP record missing test/test_list: keys={list(item.keys())}")
+
+    def _target_docstring_block(self, item: Dict[str, Any]) -> str:
+        """InCoder-style target docstring; special-case task_id == 493 like code-watermark."""
+        text = item.get("text") or item.get("prompt") or item.get("description") or ""
+        test_list = self._test_list_as_list(item)
+        task_id = item.get("task_id")
+        if task_id == 493:
+            tests_block = "\n".join(test_list[2:3])
         else:
             tests_block = "\n".join(test_list)
         return (
@@ -262,20 +303,29 @@ class MBPPDataset(BaseDataset):
             f'{tests_block}\n"""\n'
         )
 
-    def _build_fewshot_prompt(self, item: Dict[str, Any], index: int) -> str:
-        """Approximate code-watermark InCoder few-shot MBPP prompt (no torch RNG)."""
-        import random
+    def _build_zeroshot_prompt(self, item: Dict[str, Any]) -> str:
+        return self._target_docstring_block(item)
 
-        rng = random.Random(item.get("task_id", index))
+    def _build_fewshot_prompt(self, item: Dict[str, Any], index: int) -> str:
+        """code-watermark InCoder 3-shot MBPP prompt (random.Random seeded by task_id)."""
+        task_id = item.get("task_id", index)
+        rng = random.Random(task_id)
         prompt = ""
         if self._train_rows and self.few_shot_k > 0:
             k = min(self.few_shot_k, len(self._train_rows))
             shots = rng.sample(self._train_rows, k)
             for train_data in shots:
-                prompt += f'"""\n{train_data["text"]} Your code should satisfy these tests:\n'
-                prompt += "\n".join(train_data["test_list"]) + '\n"""\n'
+                train_tests = train_data.get("test_list") or []
+                if isinstance(train_tests, str):
+                    train_tests_block = train_tests
+                else:
+                    train_tests_block = "\n".join(train_tests)
+                prompt += (
+                    f'"""\n{train_data["text"]} Your code should satisfy these tests:\n'
+                    f'{train_tests_block}\n"""\n'
+                )
                 prompt += train_data["code"] + "\n"
-        prompt += self._build_zeroshot_prompt(item)
+        prompt += self._target_docstring_block(item)
         return prompt
 
     def load_data(self):
@@ -288,26 +338,27 @@ class MBPPDataset(BaseDataset):
             "download mbpp (sanitized) into dataset/mbpp/ or use from_huggingface=True",
         )
 
+        if self.few_shot:
+            self._load_train_rows()
+            if not self._train_rows:
+                logger.warning(
+                    "MBPP few_shot=True but no train rows found at %s (and HF train "
+                    "unavailable). Falling back to zero-shot InCoder target prompts. "
+                    "Place train JSONL at dataset/mbpp/mbpp_train.jsonl or use "
+                    "--from_huggingface.",
+                    self.train_data_source,
+                )
+
         for i, item in enumerate(_iter_json_or_jsonl(path)):
             if i >= self.max_samples:
                 break
-            if self.few_shot:
+            if self.few_shot and self._train_rows:
                 prompt = self._build_fewshot_prompt(item, i)
             else:
-                # Prefer explicit prompt field if present; else zero-shot InCoder-style
-                prompt = item.get("prompt")
-                if prompt is None:
-                    prompt = self._build_zeroshot_prompt(item)
+                prompt = self._build_zeroshot_prompt(item)
 
-            test_list = item.get("test_list")
-            if test_list is None and "test" in item:
-                test = item["test"]
-            elif isinstance(test_list, list):
-                test = "\n".join(test_list)
-            elif test_list is not None:
-                test = str(test_list)
-            else:
-                raise KeyError(f"MBPP record missing test/test_list: keys={list(item.keys())}")
+            test_list = self._test_list_as_list(item)
+            test = "\n".join(test_list)
 
             self.prompts.append(prompt)
             self.references.append(
@@ -375,9 +426,13 @@ class DS1000Dataset(BaseDataset):
                 if str(lib).lower() != str(self.library).lower():
                     continue
 
-            prompt = item.get("prompt") or item.get("problem") or item.get("code_context")
+            # Completion mode: match code-watermark get_prompt → doc["prompt"] only.
+            prompt = item.get("prompt")
             if prompt is None:
-                raise KeyError(f"DS-1000 record missing prompt field: keys={list(item.keys())}")
+                raise KeyError(
+                    f"DS-1000 record missing prompt field (completion mode): "
+                    f"keys={list(item.keys())}"
+                )
 
             reference_code = item.get("reference_code") or item.get("reference") or ""
             test = item.get("test") or item.get("test_code") or ""
@@ -398,13 +453,14 @@ class DS1000Dataset(BaseDataset):
 
 class HumanEvalPackDataset(BaseDataset):
     """
-    HumanEvalPack loader (Python first; multi-language sandboxes later).
+    HumanEvalPack loader (Python first; aligned with code-watermark synthesize/instruct).
 
-    Expected HF fields (bigcode/humanevalpack): prompt, declaration,
+    Expected HF fields (bigcode/humanevalpack): prompt, declaration, instruction,
     canonical_solution, test (often already includes check(...)), entry_point,
     language / config name.
 
-    code-watermark get_reference → "\\n" + test  (check inside test).
+    Generation prompt: instruction.strip() + "\\n\\n" + prompt_base (instruct style).
+    Judger task: bare prompt_base only (exec-safe; matches code-watermark postprocess).
     eval_mode=humanevalpack — do not double-append check().
     """
 
@@ -458,22 +514,31 @@ class HumanEvalPackDataset(BaseDataset):
                 if str(lang).lower() != str(self.language).lower():
                     continue
 
-            prompt = item.get("prompt") or item.get("declaration")
-            if prompt is None:
+            # prompt_base = signature/docs for judging (code-watermark get_prompt_base)
+            prompt_base = item.get("prompt") or item.get("declaration")
+            if prompt_base is None:
                 raise KeyError(
-                    f"HumanEvalPack record missing prompt field: keys={list(item.keys())}"
+                    f"HumanEvalPack record missing prompt/declaration: keys={list(item.keys())}"
                 )
+
+            instruction = item.get("instruction")
+            if instruction:
+                generation_prompt = instruction.strip() + "\n\n" + prompt_base
+            else:
+                generation_prompt = prompt_base
 
             test = item.get("test") or item.get("tests") or ""
             entry_point = item.get("entry_point") or "solution"
-            self.prompts.append(prompt)
+            self.prompts.append(generation_prompt)
             self.references.append(
                 {
-                    "task": prompt,
+                    # Bare signature for PassOrNotJudger exec; not the instruct wrap.
+                    "task": prompt_base,
                     "test": test,
                     "entry_point": entry_point,
                     "task_id": item.get("task_id") or item.get("name") or item.get("id"),
                     "language": lang,
+                    "generation_prompt": generation_prompt,
                     "eval_mode": EVAL_HUMANEVALPACK,
                 }
             )

@@ -1,4 +1,5 @@
 {
+    "_comment_g_distribution": "uniform = continuous SynthID (default; required for --detector gof). To fall back to original MarkLLM discrete SynthID, set g_distribution to bernoulli and use --detector native.",
     "algorithm_name": "SynthID",
     "ngram_len": 5,
     "keys": [
@@ -9,7 +10,7 @@
     "sampling_table_size": 65536,
     "sampling_table_seed": 0,
     "watermark_mode": "non-distortionary",
-    "g_distribution": "uniform",
+    "g_distribution": "bernoulli",
     "repeat_mask": 0,
     "num_leaves": 2,
     "context_history_size": 1024,

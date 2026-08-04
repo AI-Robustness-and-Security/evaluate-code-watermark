@@ -1,0 +1,73 @@
+# Copyright 2024–2025 evaluate-code-watermark.
+
+from __future__ import annotations
+
+import unittest
+
+from evaluation.tools.pass_at_k import (
+    code_eval_reference_string,
+    full_program_from_completion,
+    mean_pass_at_k,
+    pass_at_k,
+    pass_at_k_comb,
+)
+
+
+class TestPassAtK(unittest.TestCase):
+    def test_matches_comb_for_small_n(self):
+        for n in range(1, 15):
+            for c in range(0, n + 1):
+                for k in range(1, n + 1):
+                    self.assertAlmostEqual(
+                        pass_at_k(n, c, k),
+                        pass_at_k_comb(n, c, k),
+                        places=10,
+                        msg=f"n={n}, c={c}, k={k}",
+                    )
+
+    def test_known_values(self):
+        # All correct → 1.0 for any k
+        self.assertEqual(pass_at_k(10, 10, 1), 1.0)
+        self.assertEqual(pass_at_k(10, 10, 5), 1.0)
+        # None correct → 0.0
+        self.assertEqual(pass_at_k(10, 0, 1), 0.0)
+        self.assertEqual(pass_at_k(10, 0, 5), 0.0)
+        # pass@1 equals c/n
+        self.assertAlmostEqual(pass_at_k(10, 4, 1), 0.4)
+        # If incorrect count < k, every k-subset has a pass → 1.0
+        self.assertEqual(pass_at_k(100, 90, 25), 1.0)
+
+    def test_mean_over_problems(self):
+        # Two problems: (n=10,c=4) and (n=10,c=0) → mean pass@1 = 0.2
+        self.assertAlmostEqual(mean_pass_at_k([10, 10], [4, 0], 1), 0.2)
+
+    def test_code_eval_reference_humaneval(self):
+        ref = {
+            "eval_mode": "humaneval_check",
+            "test": "\ndef check(candidate):\n    assert candidate(1)==1\n",
+            "entry_point": "foo",
+            "task": "def foo():\n",
+        }
+        s = code_eval_reference_string(ref)
+        self.assertTrue(s.startswith("\n"))
+        self.assertIn("check(foo)", s)
+
+    def test_code_eval_reference_mbpp(self):
+        ref = {
+            "eval_mode": "mbpp_asserts",
+            "test": "assert add(1,2)==3\nassert add(0,0)==0",
+            "task": '"""\n...\n"""\n',
+        }
+        self.assertEqual(code_eval_reference_string(ref), ref["test"])
+
+    def test_full_program(self):
+        ref = {"task": "def foo():\n"}
+        self.assertEqual(full_program_from_completion(ref, "    return 1\n"), "def foo():\n    return 1\n")
+        self.assertEqual(
+            full_program_from_completion(ref, "def foo():\n    return 1\n"),
+            "def foo():\n    return 1\n",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
