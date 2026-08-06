@@ -23,7 +23,12 @@ from math import log
 from ..base import BaseWatermark, BaseConfig
 from .mersenne import MersenneRNG
 from utils.utils import load_config_file
-from .cython_files.levenshtein import levenshtein
+try:
+    # Preferred: compiled Cython kernel (needs a C compiler; see cython_files/setup.py).
+    from .cython_files.levenshtein import levenshtein
+except ImportError:
+    # Fallback: equivalent pure-numpy DP, validated against the .pyx recurrence.
+    from ..levenshtein_numpy import levenshtein_its as levenshtein
 from utils.transformers_config import TransformersConfig
 from exceptions.exceptions import AlgorithmNameMismatchError
 from visualize.data_for_visualization import DataForVisualization
@@ -101,9 +106,18 @@ class ITSEditUtils:
         return A
 
 class ITSEdit(BaseWatermark):
-    """Top-level class for the EXPEdit algorithm."""
-    def __init__(self, algorithm_config: str, transformers_config: TransformersConfig, *args, **kwargs) -> None:
-        self.config = ITSEditConfig(algorithm_config, transformers_config)
+    """Top-level class for the ITSEdit algorithm."""
+    def __init__(self, algorithm_config: str | ITSEditConfig, transformers_config: TransformersConfig | None = None, *args, **kwargs) -> None:
+        # Accept either a config path or an already-built ITSEditConfig. AutoWatermark.load
+        # builds the config itself and calls watermark_class(config) with a single positional
+        # argument, so requiring transformers_config here made ITSEdit unloadable via the
+        # documented AutoWatermark entrypoint.
+        if isinstance(algorithm_config, str):
+            self.config = ITSEditConfig(algorithm_config, transformers_config)
+        elif isinstance(algorithm_config, ITSEditConfig):
+            self.config = algorithm_config
+        else:
+            raise TypeError("algorithm_config must be either a path string or a ITSEditConfig instance")
         self.utils = ITSEditUtils(self.config)
     
     def generate(self,model,prompts,vocab_size,n,m,seeds,key_func,sampler,random_offset=False):
@@ -119,17 +133,25 @@ class ITSEdit(BaseWatermark):
             pis.append(pi.unsqueeze(0))
         xis = torch.vstack(xis)
         pis = torch.vstack(pis)
-        offset = torch.zeros(size=(batch_size,),dtype=torch.int64)
+        # random_offset was accepted and then ignored, so every sample started at xi[0]
+        # while adjacency() still searched all n cyclic offsets and took the minimum --
+        # paying a full multiple-comparison penalty for a randomisation that never
+        # happened. Honour the flag, matching the reference implementation and EXPEdit's
+        # `shift = torch.randint(pseudo_length, (1,))`.
+        if random_offset:
+            offset = torch.randint(n, size=(batch_size,), dtype=torch.int64)
+        else:
+            offset = torch.zeros(size=(batch_size,), dtype=torch.int64)
         inputs = prompts.to(model.device)
         attn = torch.ones_like(inputs)
         past = None
         # Generate tokens
         for i in range(m):
             with torch.no_grad():
-                if past:
+                if past is not None:
                     output = model(inputs[:,-1:], past_key_values=past, attention_mask=attn)
                 else:
-                    output = model(inputs)
+                    output = model(inputs, attention_mask=attn)
             probs = torch.nn.functional.softmax(output.logits[:,-1], dim=-1).cpu()
             tokens = sampler(probs, pis, xis[torch.arange(batch_size),(offset.squeeze()+i)%n]).to(model.device)
             inputs = torch.cat([inputs, tokens], dim=-1)
@@ -139,41 +161,85 @@ class ITSEdit(BaseWatermark):
 
         return inputs.detach().cpu()
     
+    def _eos_token_ids(self) -> set[int]:
+        '''Collect every id that marks end-of-response for the loaded model.
+
+        The upstream implementation hardcoded id 2 (LLaMA's </s>). That is wrong for any
+        other tokenizer: on Qwen2.5 id 2 is an ordinary byte-level token, so clip() would
+        cut mid-response, and the real terminators (<|endoftext|>, <|im_end|>) were kept.
+        '''
+        ids: set[int] = set()
+
+        def _add(value) -> None:
+            if isinstance(value, (list, tuple, set)):
+                for item in value:
+                    _add(item)
+            elif value is not None:
+                ids.add(int(value))
+
+        _add(getattr(self.config.generation_tokenizer, 'eos_token_id', None))
+        generation_config = getattr(self.config.generation_model, 'generation_config', None)
+        if generation_config is not None:
+            _add(getattr(generation_config, 'eos_token_id', None))
+        return ids
+
     def clip(self,tokens):
-        '''Clip tokens to remove padding.'''
-        eos = torch.where(tokens == 2)[0] # find instances of the EOS token
+        '''Truncate the response at the first end-of-response token.'''
+        eos_ids = self._eos_token_ids()
+        if not eos_ids:
+            return tokens
+        mask = torch.zeros_like(tokens, dtype=torch.bool)
+        for eos_id in eos_ids:
+            mask |= tokens == eos_id
+        eos = torch.where(mask)[0]
         if len(eos) > 0:
-            # truncate after the first EOS token (end of the response)
+            # truncate at the first EOS token (end of the response)
             tokens = tokens[:eos[0]]
 
         return tokens
-    
+
     def generate_unwatermarked_text(self, prompt: str, *args, **kwargs) -> str:
         '''Generate unwatermarked text.'''
         def generate_rnd(prompts,m,model):
             inputs = prompts.to(model.device)
             attn = torch.ones_like(inputs)
             past = None
+            # Seed once. Re-seeding inside the loop pinned the global RNG to the same
+            # state on every step, so multinomial drew from an identical stream each time.
+            torch.manual_seed(self.config.key)
             for i in range(m):
-                torch.manual_seed(self.config.key)
                 with torch.no_grad():
-                    output = model(inputs)
+                    # Feed only the newest token once a cache exists. Re-running the full
+                    # prefix every step re-materialised a [1, L, vocab] logit tensor and a
+                    # full-length KV cache per iteration, which is what exhausted memory.
+                    if past is not None:
+                        output = model(inputs[:,-1:], past_key_values=past, attention_mask=attn)
+                    else:
+                        output = model(inputs, attention_mask=attn)
+                    
+                    probs = torch.nn.functional.softmax(output.logits[:,-1], dim=-1)
+                    tokens = torch.multinomial(probs,1)
+                    inputs = torch.cat([inputs, tokens], dim=1)
 
-                probs = torch.nn.functional.softmax(output.logits[:,-1], dim=-1)
-                tokens = torch.multinomial(probs,1)
-                inputs = torch.cat([inputs, tokens], dim=1)
+                    past = output.past_key_values
+                    attn = torch.cat([attn, attn.new_ones((attn.shape[0], 1))], dim=-1)
+                    del output, probs
 
-                past = output.past_key_values
-                attn = torch.cat([attn, attn.new_ones((attn.shape[0], 1))], dim=-1)
-            
             return inputs.detach().cpu()
         encoded_prompt = self.config.generation_tokenizer.encode(prompt, return_tensors='pt', truncation=True, max_length=2048)[0].to(self.config.device)
         prompt_tokens = len(encoded_prompt)
         unwatermarked_prompt=generate_rnd(encoded_prompt.unsqueeze(0),self.config.sequence_length,self.config.generation_model)[0,prompt_tokens:]
-        return self.config.generation_tokenizer.decode(unwatermarked_prompt, skip_special_tokens=True)
+        unwatermarked_sample = self.clip(unwatermarked_prompt)
+        return self.config.generation_tokenizer.decode(unwatermarked_sample, skip_special_tokens=True)
     
     def generate_watermarked_text(self, prompt: str, *args, **kwargs):
         """Generate watermarked text."""
+        # The watermark key must be the SAME at generation and detection: detect_watermark
+        # reseeds to config.key and takes seeds[0], so generation has to derive its key the
+        # identical way. Without this the key seeds came from whatever global RNG state
+        # happened to be current, so every sample after the first was watermarked under a
+        # key the detector never tests against -- the detector was scoring noise.
+        torch.manual_seed(self.config.key) # check if this is needed!
         seeds = torch.randint(2**32, (self.config.sequence_length,))
         # Encode prompt
         encoded_prompt = self.config.generation_tokenizer.encode(prompt, return_tensors='pt', truncation=True, max_length=2048)[0].to(self.config.device)
@@ -225,12 +291,7 @@ class ITSEdit(BaseWatermark):
         return levenshtein(tokens.numpy(),xi.squeeze().numpy(),gamma)
     
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
-        """Detect watermark in the text.
-
-        Returns a higher-is-watermarked ``score`` (= ``-log(p_value)``) for ROC /
-        dynamic-threshold metrics. The raw p-value is in ``p_value``; the boolean
-        decision still uses ``p_value <= p_threshold``.
-        """
+        """Detect watermark in the text."""
         torch.manual_seed(self.config.key)
         seeds = torch.randint(2**32, (self.config.sequence_length,))
         encoded_text = self.config.generation_tokenizer.encode(text, return_tensors='pt', truncation=True,max_length=2048)[0]
@@ -251,17 +312,10 @@ class ITSEdit(BaseWatermark):
                                              test_stat,
                                              n_runs=self.config.n_runs,)
         pval_watermark = test(encoded_text, seeds[0])
-        p_val = float(pval_watermark.item() if hasattr(pval_watermark, "item") else pval_watermark)
-        is_watermarked = bool(p_val <= self.config.p_threshold)
-        score = -log(max(p_val, 1e-300))
         if return_dict:
-            return {
-                "is_watermarked": is_watermarked,
-                "score": float(score),
-                "p_value": p_val,
-            }
+            return {"is_watermarked": (pval_watermark<=self.config.p_threshold).item(), "score": pval_watermark.item()}
         else:
-            return (is_watermarked, score)
+            return ((pval_watermark<=self.config.p_threshold).item(), pval_watermark.item())
     
     def get_data_for_visualization(self, text: str, *args, **kwargs):
         """Get data for visualization."""

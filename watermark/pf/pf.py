@@ -258,8 +258,14 @@ class PF(BaseWatermark):
         score = self.utils.get_scores(scores)
         alpha = self.config.gen_kwargs.get("alpha", 0.01)
         threshold = self.utils.get_threshold(len(scores), alpha)
+        # get_scores sums over tokens and returns one entry per payload slot, i.e. shape
+        # (payload_max + 1,). numpy >= 2 rejects float() on a size-1 array, so reduce
+        # explicitly: with payload=0 there is a single slot, and for multi-bit payloads
+        # PF is scored on the best-scoring slot. THE FOLLOWING TWO LINES WERE ADDED.
+        score_arr = np.asarray(score, dtype=float).reshape(-1)
+        score = float(score_arr.max()) if score_arr.size else 0.0
         result = bool(score > threshold)
-        score = float(score)
+        # score = float(score) # THIS LINE WAS REMOVED.
         if return_dict:
             return {"is_watermarked": result, "score": score}
         else:

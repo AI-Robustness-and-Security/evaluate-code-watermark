@@ -1,6 +1,5 @@
 transformers
 datasets
-evaluate
 nltk
 jieba
 accelerate
@@ -10,6 +9,7 @@ matplotlib
 Cython
 Pillow==9.4.0
 sacrebleu
+rouge-score
 sentence-transformers
 networkx
 translate
@@ -17,3 +17,6 @@ tiktoken
 numpy
 scipy
 tqdm
+
+# Optional: only needed for BERTScoreCalculator (pulls in pandas).
+# bert-score

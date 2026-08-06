@@ -15,13 +15,6 @@
 # ============================================
 # synthid.py
 # Description: Implementation of SynthID algorithm
-#
-# g_distribution (config/SynthID.json):
-#   - "uniform" (default): continuous U[0,1] tournament g-values for GoF
-#     detection (--detector gof). Uses chunked sum_probs_for_lower_g_values
-#     to avoid a full vocab×vocab allocation (OOM on large vocabs).
-#   - "bernoulli": fall back to original MarkLLM discrete Bernoulli(0.5)
-#     SynthID. Cheap score update; use --detector native (GoF unsupported).
 # ============================================
 
 import torch
@@ -51,8 +44,7 @@ class SynthIDConfig(BaseConfig):
         self.threshold = self.config_dict['threshold']
         self.watermark_mode = self.config_dict['watermark_mode']
         self.num_leaves = self.config_dict['num_leaves']
-        # "uniform" = continuous (GoF); "bernoulli" = original MarkLLM discrete fallback.
-        # Change config/SynthID.json (or --config_path) to switch; see module docstring.
+        # Continuous U[0,1] g-values (GoF paper) vs discrete Bernoulli(0.5) (MarkLLM default).
         self.g_distribution = self.config_dict.get('g_distribution', 'bernoulli')
         self.repeat_mask = int(self.config_dict.get('repeat_mask', 1))
 
@@ -62,12 +54,28 @@ class SynthIDConfig(BaseConfig):
         if self.g_distribution not in ['uniform', 'bernoulli']:
             raise ValueError(
                 f"Invalid g_distribution: {self.g_distribution}. "
-                "Expected 'uniform' (continuous / GoF) or 'bernoulli' "
-                "(original MarkLLM discrete fallback; use --detector native)."
+                "Expected 'uniform' (continuous) or 'bernoulli' (discrete)."
             )
         
-        self.top_k = getattr(self.transformers_config, 'top_k', -1)
-        self.temperature = getattr(self.transformers_config, 'temperature', 0.7)
+        # top_k bounds the tournament candidate set. The continuous (uniform) g-value
+        # path compares every candidate against every other in
+        # SynthIDUtils.sum_probs_for_lower_g_values, which allocates a
+        # (top_k x top_k) mask per layer — O(vocab^2) and multi-GB if left unbounded
+        # (151936^2 x 4B = 92GB on Qwen2.5). Prefer the algorithm config, then
+        # transformers_config, then unbounded.
+        self.top_k = self.config_dict.get(
+            'top_k', getattr(self.transformers_config, 'top_k', -1)
+        )
+        self.temperature = self.config_dict.get(
+            'temperature', getattr(self.transformers_config, 'temperature', 0.7)
+        )
+        if self.g_distribution == 'uniform' and self.top_k <= 0:
+            raise ValueError(
+                "Continuous SynthID (g_distribution='uniform') requires a positive "
+                "top_k: the tournament comparison is O(top_k^2) per layer and will "
+                "exhaust memory over a full vocabulary. Set 'top_k' in "
+                "config/SynthID.json (e.g. 40)."
+            )
         
     @property
     def algorithm_name(self) -> str:
@@ -114,34 +122,16 @@ class SynthIDUtils:
             current_hash = torch.add(current_hash, increment)
         return current_hash
 
-    # Row chunk size for continuous sum_probs; keeps peak temp O(chunk × V)
-    # instead of O(V²) (~9 GiB for StarCoder2-sized vocab).
-    SUM_PROBS_CHUNK = 2048
-
-    def sum_probs_for_lower_g_values(
-        self,
-        g_values_at_depth,
-        probs,
-        chunk_size: int | None = None,
-    ):
-        """Sum of probabilities for tokens with g-values less than each token's g-value.
-
-        Used only by continuous SynthID (g_distribution='uniform'). Computes the
-        same result as a full vocab×vocab comparison mask, but accumulates in
-        row chunks to avoid allocating V×V on GPU.
-        """
-        batch_size, vocab_size = g_values_at_depth.shape
+    def sum_probs_for_lower_g_values(self, g_values_at_depth, probs):
+        """Sum of probabilities for tokens with g-values less than each token's g-value."""
+        batch_size, _ = g_values_at_depth.shape
         result = torch.zeros_like(probs)
-        chunk = chunk_size if chunk_size is not None else self.SUM_PROBS_CHUNK
 
         for b in range(batch_size):
-            g_b = g_values_at_depth[b]
-            p_b = probs[b]
-            for start in range(0, vocab_size, chunk):
-                end = min(start + chunk, vocab_size)
-                # (chunk, 1) vs (1, V) → (chunk, V) mask of g_j < g_i for i in [start, end)
-                comparison_mask = g_b.unsqueeze(0) < g_b[start:end].unsqueeze(1)
-                result[b, start:end] = torch.sum(comparison_mask * p_b.unsqueeze(0), dim=1)
+            g_values_expanded = g_values_at_depth[b].unsqueeze(1)
+            g_values_transposed = g_values_at_depth[b].unsqueeze(0)
+            comparison_mask = g_values_transposed < g_values_expanded
+            result[b] = torch.sum(comparison_mask * probs[b].unsqueeze(0), dim=1)
 
         return result
 
@@ -154,12 +144,8 @@ class SynthIDUtils:
         """Updates scores using the g values.
 
         We assume that the scores are in the log space.
-
         Args:
-            g_distribution:
-                'uniform' — continuous tournament (GoF / paper default).
-                'bernoulli' — original MarkLLM discrete SynthID fallback
-                (set in config; use --detector native).
+            g_distribution: 'uniform' (continuous) or 'bernoulli' (discrete).
             scores: Scores (batch_size, vocab_size).
             g_values: G values (batch_size, vocab_size, depth).
 
@@ -172,14 +158,12 @@ class SynthIDUtils:
         probs = torch.softmax(scores, dim=1)
 
         if g_distribution == 'uniform':
-            # Continuous path: tournament reweight via chunked lower-g mass.
             for i in range(depth):
                 g_values_at_depth = g_values[:, :, i]
                 prob_lower_g_values = self.sum_probs_for_lower_g_values(g_values_at_depth, probs)
                 probs = probs * (probs + 2 * prob_lower_g_values)
                 probs = probs / torch.sum(probs, dim=1, keepdim=True)
         else:
-            # Original MarkLLM discrete Bernoulli(0.5) path (config fallback).
             for i in range(depth):
                 g_values_at_depth = g_values[:, :, i]
                 g_mass_at_depth = (g_values_at_depth * probs).sum(axis=1, keepdims=True)
@@ -405,8 +389,21 @@ class SynthIDLogitsProcessor(LogitsProcessor):
                 [False] * batch_size, device=self.device
             ).unsqueeze(1)
 
-        # Return original scores if context is repeated, otherwise return updated scores
-        return torch.where(is_repeated, scores, updated_scores)
+        # Return original scores if context is repeated, otherwise return updated scores.
+        # return torch.where(is_repeated, scores, updated_scores) # THIS LINE WAS REMOVED.
+        # Both branches are expressed over the (batch, top_k) candidate set. THE FOLLOWING LINES WERE ADDED.
+        original_top_k = torch.gather(scores, 1, top_k_indices)
+        chosen_top_k = torch.where(is_repeated, original_top_k, updated_scores)
+
+        if self.config.top_k > 0:
+            # Scatter the candidate scores back over the full vocabulary. Tokens outside
+            # the top-k set are masked out, which is what top-k sampling means; without
+            # this the processor returns a (batch, top_k) tensor and generate() fails on
+            # the shape mismatch against (batch, vocab_size).
+            result = torch.full_like(scores, float("-inf"))
+            return result.scatter(1, top_k_indices, chosen_top_k)
+
+        return chosen_top_k
 
     def _compute_keys(self, context: torch.LongTensor, top_k_indices: torch.LongTensor) -> tuple[torch.LongTensor, torch.LongTensor]:
         """Compute ngram keys for given context and possible next tokens."""
@@ -438,7 +435,7 @@ class SynthIDLogitsProcessor(LogitsProcessor):
     def compute_g_values(
         self,
         input_ids: torch.LongTensor,
-    ) -> torch.Tensor:
+    ) -> torch.LongTensor:
         """Computes g values for each ngram from the given sequence of tokens.
 
         Args:
@@ -446,19 +443,7 @@ class SynthIDLogitsProcessor(LogitsProcessor):
 
         Returns:
             G values (batch_size, input_len - (ngram_len - 1), depth).
-            If ``input_len < ngram_len``, returns an empty sequence dimension
-            ``(batch_size, 0, depth)`` — callers must treat this as "no evidence"
-            (code completions can be shorter than the n-gram window).
-        """
-        batch_size, seq_len = input_ids.shape
-        depth = int(self.keys.shape[0])
-        if seq_len < self.ngram_len:
-            # unfold() raises if size > dimension length (e.g. "    pass" → 2 toks).
-            return torch.zeros(
-                (batch_size, 0, depth),
-                device=input_ids.device,
-                dtype=self.sampling_table.dtype,
-            )
+        """ 
         ngrams = input_ids.unfold(dimension=1, size=self.ngram_len, step=1)
         ngram_keys = self.compute_ngram_keys(ngrams)
         return self.sample_g_values(ngram_keys)
@@ -614,9 +599,6 @@ class SynthID(BaseWatermark):
         Used by GoF detection: under continuous uniform g-values, the mean over
         depth is Irwin–Hall / depth and is transformed to Uniform via PIT.
 
-        Works for both ``g_distribution`` modes; GoF adapter still requires
-        continuous ``uniform``. Short texts (< ngram_len tokens) yield empty arrays.
-
         Returns:
             pivotal: np.ndarray shape (seq_len_after_ngram,)
             g_values: np.ndarray shape (seq_len_after_ngram, depth)
@@ -626,11 +608,8 @@ class SynthID(BaseWatermark):
             return_tensors="pt",
             add_special_tokens=False,
         )["input_ids"].to(self.config.device)
-        if encoded_text.shape[1] < self.config.ngram_len:
-            depth = self.watermarking_depth
-            return np.array([], dtype=np.float64), np.zeros((0, depth), dtype=np.float64)
         g_values = self.logits_processor.compute_g_values(encoded_text)
-        pivotal = torch.mean(g_values.float(), dim=-1)
+        pivotal = torch.mean(g_values, dim=-1)
         return pivotal.squeeze().cpu().numpy(), g_values.squeeze().cpu().numpy()
 
     @property
@@ -640,11 +619,6 @@ class SynthID(BaseWatermark):
 
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
         """Detect watermark in the text.
-
-        Same scoring path for continuous (``uniform``) and discrete (``bernoulli``)
-        g-values; only the sampled g table differs. Texts shorter than
-        ``ngram_len`` tokens cannot form an n-gram window — return H0-neutral
-        mean score 0.5 (not watermarked) instead of crashing on ``unfold``.
         
         Args:
             text (str): Text to detect watermark in
@@ -659,15 +633,6 @@ class SynthID(BaseWatermark):
             return_tensors="pt", 
             add_special_tokens=False
         )["input_ids"].to(self.config.device)
-
-        # Code completions after TruncateTask/CodeGeneration editors can be tiny
-        # (e.g. "    pass"); MarkLLM text demos rarely hit this.
-        if encoded_text.shape[1] < self.config.ngram_len:
-            score = 0.5
-            is_watermarked = False
-            if return_dict:
-                return {"is_watermarked": is_watermarked, "score": float(score)}
-            return (is_watermarked, float(score))
         
         # Compute g-values for the text
         g_values = self.logits_processor.compute_g_values(encoded_text)

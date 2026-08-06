@@ -5,7 +5,11 @@ from libc.math cimport sqrt, log
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def levenshtein(long[:] x, float[:,:] y, float gamma=0.0):
+# x holds token ids, which numpy produces as int64. `long` is 64-bit on Linux but only
+# 32-bit under MSVC, so the original `long[:]` signature rejects int64 buffers on Windows
+# ("Buffer dtype mismatch, expected 'long' but got 'long long'"). np.int64_t is 64-bit on
+# every platform, so this is the same type on Linux and a working one on Windows.
+def levenshtein(np.int64_t[:] x, float[:,:] y, float gamma=0.0):
     cdef int i, j
     cdef float cost,tmp
 

@@ -23,7 +23,12 @@ from math import log
 from ..base import BaseWatermark, BaseConfig
 from .mersenne import MersenneRNG
 from utils.utils import load_config_file
-from .cython_files.levenshtein import levenshtein
+try:
+    # Preferred: compiled Cython kernel (needs a C compiler; see cython_files/setup.py).
+    from .cython_files.levenshtein import levenshtein
+except ImportError:
+    # Fallback: equivalent pure-numpy DP, validated against the .pyx recurrence.
+    from ..levenshtein_numpy import levenshtein_exp as levenshtein
 from utils.transformers_config import TransformersConfig
 from exceptions.exceptions import AlgorithmNameMismatchError
 from visualize.data_for_visualization import DataForVisualization
@@ -150,12 +155,8 @@ class EXPEdit(BaseWatermark):
         return watermarked_text
 
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
-        """Detect watermark in the text.
+        """Detect watermark in the text."""
 
-        Returns a higher-is-watermarked ``score`` (= ``-log(p_value)``) for ROC /
-        dynamic-threshold metrics. The raw p-value is in ``p_value``; the boolean
-        decision still uses ``p_value < p_threshold``.
-        """
         encoded_text = self.config.generation_tokenizer.encode(text, return_tensors='pt', add_special_tokens=False).numpy()[0]
 
         test_result, _ = self.utils.one_run(encoded_text, self.utils.xi.numpy())
@@ -170,21 +171,16 @@ class EXPEdit(BaseWatermark):
             p_val += null_result <= test_result
             print(f"round: {i + 1}, good: {null_result > test_result}")
 
-        p_val = float((p_val + 1.0) / (self.config.n_runs + 1.0))
+        p_val = (p_val + 1.0) / (self.config.n_runs + 1.0)
 
-        # Determine if the p-value indicates a watermark
+        # Determine if the computed score exceeds the threshold for watermarking
         is_watermarked = p_val < self.config.p_threshold
-        score = -log(max(p_val, 1e-300))
 
         # Return results based on the `return_dict` flag
         if return_dict:
-            return {
-                "is_watermarked": bool(is_watermarked),
-                "score": float(score),
-                "p_value": p_val,
-            }
+            return {"is_watermarked": is_watermarked, "score": p_val}
         else:
-            return (is_watermarked, score)
+            return (is_watermarked, p_val)
 
     def get_data_for_visualization(self, text: str, *args, **kwargs):
         """Get data for visualization."""

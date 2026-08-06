@@ -15,5 +15,6 @@
     "num_leaves": 2,
     "context_history_size": 1024,
     "detector_type": "mean",
-    "threshold": 0.52
+    "threshold": 0.52,
+    "top_k": 0
 }

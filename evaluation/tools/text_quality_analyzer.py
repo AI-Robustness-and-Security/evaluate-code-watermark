@@ -20,7 +20,18 @@
 import math
 import torch
 import sacrebleu
-from bert_score import BERTScorer
+
+# BERTScore is only needed by BERTScoreCalculator. It pulls in pandas, which can be
+# unavailable (e.g. blocked compiled extension), so keep the module importable for the
+# code-benchmark judgers and fail only when BERTScoreCalculator is actually constructed.
+try:
+    from bert_score import BERTScorer
+except ImportError as _bert_score_import_error:  # pragma: no cover
+    BERTScorer = None
+    _BERT_SCORE_UNAVAILABLE = _bert_score_import_error
+else:
+    _BERT_SCORE_UNAVAILABLE = None
+
 from rouge_score import rouge_scorer
 from utils.openai_utils import OpenAIAPI
 from exceptions.exceptions import CodeExecutionError, InvalidAnswerError
@@ -202,6 +213,11 @@ class BERTScoreCalculator(ReferencedTextQualityAnalyzer):
     """BERTScore calculator for text quality analysis."""
 
     def __init__(self, model_path: str) -> None:
+        if BERTScorer is None:
+            raise ImportError(
+                "BERTScoreCalculator requires the 'bert_score' package (and its pandas "
+                "dependency), which failed to import."
+            ) from _BERT_SCORE_UNAVAILABLE
         self.model_path = model_path
         self.bert_scorer = BERTScorer(
             model_type=model_path,

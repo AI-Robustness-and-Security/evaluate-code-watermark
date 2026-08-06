@@ -38,7 +38,7 @@ from watermark.auto_watermark import AutoWatermark
 ALGORITHM_NAMES = ["KGW", "SWEET", "SynthID", "Unbiased", "EXPEdit", "ITSEdit", "PF"]
 DATASET_NAMES = ["humaneval", "mbpp", "ds1000", "humanevalpack"]
 
-DEFAULT_MODEL = "bigcode/starcoder2-7b"
+DEFAULT_MODEL = "facebook/opt-1.3b"
 
 
 def add_shared_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -90,11 +90,6 @@ def add_shared_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="If local JSONL is missing, download once via datasets.load_dataset.",
     )
     parser.add_argument(
-        "--mbpp_zero_shot",
-        action="store_true",
-        help="Disable MBPP 3-shot InCoder prompts (code-watermark default is few-shot).",
-    )
-    parser.add_argument(
         "--max_new_tokens",
         type=int,
         default=200,
@@ -106,111 +101,13 @@ def add_shared_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default=None,
         help="Optional algorithm JSON config path (default: config/{algorithm}.json).",
     )
-    # Multi-sample / Pass@k / shared cache
-    parser.add_argument(
-        "--n_samples",
-        type=int,
-        default=20,
-        help="Number of samples per prompt for Pass@k and shared detection cache.",
-    )
-    parser.add_argument(
-        "--pass_k",
-        type=int,
-        nargs="+",
-        default=[1, 10],
-        help="k values for Pass@k (default: 1 10). Requires n_samples >= max(k).",
-    )
-    parser.add_argument(
-        "--generations_path",
-        type=str,
-        default=None,
-        help="Optional explicit path to generation cache JSON.",
-    )
-    parser.add_argument(
-        "--reuse_generations",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Reuse existing generation cache when present (default: true).",
-    )
-    parser.add_argument(
-        "--force_regenerate",
-        action="store_true",
-        help="Ignore existing cache and regenerate samples.",
-    )
-    parser.add_argument(
-        "--temperature",
-        type=float,
-        default=0.2,
-        help="Sampling temperature for generation (code-watermark eval default 0.2).",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="RNG seed for reproducible multi-sample generation.",
-    )
-    parser.add_argument(
-        "--dtype",
-        type=str,
-        default="bfloat16",
-        choices=["bfloat16", "float16", "float32", "bf16", "fp16", "fp32"],
-        help=(
-            "Model weight dtype (default: bfloat16). Aliases: bf16/fp16/fp32. "
-            "Independent of --detector native/gof. Use float32 only if needed."
-        ),
-    )
     return parser
-
-
-_DTYPE_ALIASES = {
-    "bfloat16": torch.bfloat16,
-    "bf16": torch.bfloat16,
-    "float16": torch.float16,
-    "fp16": torch.float16,
-    "float32": torch.float32,
-    "fp32": torch.float32,
-}
 
 
 def resolve_device(device: Optional[str] = None) -> str:
     if device:
         return device
     return "cuda" if torch.cuda.is_available() else "cpu"
-
-
-def resolve_torch_dtype(
-    dtype: Optional[str] = None,
-    device: Optional[str] = None,
-) -> torch.dtype:
-    """Resolve CLI dtype string; default bfloat16 on GPU, float32 on CPU."""
-    if dtype is not None:
-        key = dtype.lower()
-        if key not in _DTYPE_ALIASES:
-            raise ValueError(f"Unknown dtype '{dtype}'. Choose from {list(_DTYPE_ALIASES)}")
-        return _DTYPE_ALIASES[key]
-    device = resolve_device(device)
-    if device.startswith("cuda") or device.startswith("hip"):
-        return torch.bfloat16
-    return torch.float32
-
-
-def dtype_name(dtype: torch.dtype) -> str:
-    """Canonical name for cache meta / logs."""
-    if dtype == torch.bfloat16:
-        return "bfloat16"
-    if dtype == torch.float16:
-        return "float16"
-    if dtype == torch.float32:
-        return "float32"
-    return str(dtype).replace("torch.", "")
-
-
-def resolve_dtype_name(
-    dtype: Optional[str] = None,
-    device: Optional[str] = None,
-) -> str:
-    """Canonical dtype string after applying GPU/CPU defaults."""
-    return dtype_name(resolve_torch_dtype(dtype, device=device))
 
 
 def load_dataset(
@@ -220,7 +117,6 @@ def load_dataset(
     language: Optional[str] = None,
     library: Optional[str] = None,
     from_huggingface: bool = False,
-    mbpp_zero_shot: bool = False,
 ) -> BaseDataset:
     """Factory returning HumanEval / MBPP / DS-1000 / HumanEvalPack loaders."""
     key = name.lower().replace("-", "").replace("_", "")
@@ -235,7 +131,6 @@ def load_dataset(
             data_source=data_source,
             max_samples=max_samples,
             from_huggingface=from_huggingface,
-            few_shot=not mbpp_zero_shot,
         )
     if key in ("ds1000", "ds-1000"):
         return DS1000Dataset(
@@ -254,39 +149,45 @@ def load_dataset(
     raise ValueError(f"Unknown dataset '{name}'. Choose from {DATASET_NAMES}.")
 
 
+def _model_vocab_size(model, tokenizer) -> int:
+    """Return the model's output logit dimension, falling back to tokenizer length.
+
+    Watermarks build vocab-sized tables (green lists, g-value tables, Gumbel keys) and
+    index them with token ids sampled from the model's logits. If the table is sized by
+    len(tokenizer) but the model emits more logits, sampling a high id raises IndexError.
+    """
+    output_embeddings = model.get_output_embeddings()
+    if output_embeddings is not None and hasattr(output_embeddings, "weight"):
+        return int(output_embeddings.weight.shape[0])
+    config_vocab = getattr(model.config, "vocab_size", None)
+    if config_vocab:
+        return int(config_vocab)
+    return len(tokenizer)
+
+
 def load_code_model(
     model_name: str,
     device: Optional[str] = None,
     max_new_tokens: int = 200,
-    temperature: float = 0.2,
-    do_sample: bool = True,
-    dtype: Optional[str] = None,
 ) -> TransformersConfig:
-    """Load a causal LM + tokenizer into TransformersConfig.
-
-    Device and dtype are independent of --detector (native vs gof). On GPU,
-    defaults to bfloat16 so continuous SynthID (and large models) fit in
-    ~32GB VRAM; override with dtype='float32' if needed.
-    """
+    """Load a causal LM + tokenizer into TransformersConfig."""
     device = resolve_device(device)
-    resolved_dtype = resolve_torch_dtype(dtype, device=device)
-    print(f"Loading model {model_name} on device={device} dtype={dtype_name(resolved_dtype)}")
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    # Prefer `dtype=` (transformers ≥4.56); `torch_dtype=` is deprecated.
-    model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        dtype=resolved_dtype,
-    ).to(device)
+    # Force float32: several watermarks (e.g. Unbiased) push logits through numpy, and
+    # numpy has no bfloat16. Code models such as Qwen2.5-Coder default to bfloat16.
+    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.float32).to(device)
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
     return TransformersConfig(
         model=model,
         tokenizer=tokenizer,
-        vocab_size=len(tokenizer),
+        # Must match the model's logit dimension, not len(tokenizer). Models like
+        # Qwen2.5 pad the output layer (151936) above the tokenizer length (151665),
+        # so vocab-sized watermark tables indexed by sampled token ids overflow.
+        vocab_size=_model_vocab_size(model, tokenizer),
         device=device,
         max_new_tokens=max_new_tokens,
-        do_sample=do_sample,
-        temperature=temperature,
+        do_sample=True,
     )
 
 
