@@ -12,18 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RQ2 clean detectability with per-sample crash recovery.
+"""RQ2 detectability with per-sample crash recovery.
 
-Same output schema as run_detectability.py, but every finished sample is appended to a
-JSONL checkpoint and fsync'd before the next one starts. A hard crash (BSOD, power loss)
-therefore costs at most the single in-flight sample: re-running the identical command
-skips everything already recorded and continues.
+Same generation / detection logic as ``run_detectability.py``:
 
-The checkpoint stores the generated text alongside the score, so a resume never has to
-re-generate work it already paid for.
+- TruncateTask (prompt-stripped) completions
+- Detect on completion only (no prompt prepend)
+- Shared ``outputs/generations/`` JSON written when the run finishes
+- ``resolve_reverse``, optional GoF wrap, attacks, ``n_samples``,
+  ``--detect_sample_index``
 
-    python -m experiments.run_detectability_ckpt --algorithm ITSEdit --max_samples 20 \
-        --model Qwen/Qwen2.5-Coder-1.5B-Instruct
+Additionally, every finished (kind, task_index, sample_index) unit is appended
+to a JSONL checkpoint and fsync'd before the next one starts. Re-running the
+same command skips completed units and continues.
+
+    python -m experiments.run_detectability_ckpt \\
+        --algorithm ITSEdit --dataset humaneval \\
+        --max_samples 20 --n_samples 1 --detector native
 """
 
 from __future__ import annotations
@@ -32,29 +37,49 @@ import argparse
 import json
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-from sklearn.metrics import roc_auc_score
 
-from evaluation.tools.success_rate_calculator import DynamicThresholdSuccessRateCalculator
 from experiments.common import (
     add_shared_args,
+    chdir_project_root,
     ensure_output_dir,
     load_code_model,
     load_dataset,
     load_watermark,
+    resolve_dtype_name,
     write_json,
 )
-from experiments.run_detectability import resolve_reverse
+from experiments.generation_cache import (
+    CACHE_COMPLETION_EDITORS,
+    build_cache_path,
+    model_slug,
+    save_generations,
+    strip_prompt,
+)
+from experiments.run_detectability import (
+    ATTACK_CHOICES,
+    DETECTOR_CHOICES,
+    _score_texts,
+    build_attack_editors,
+    maybe_wrap_gof,
+    resolve_reverse,
+    set_seed,
+)
+from detection.gof.adapter import DEFAULT_GOF_TESTS
+from evaluation.tools.success_rate_calculator import DynamicThresholdSuccessRateCalculator
 
 WATERMARKED = "watermarked"
 UNWATERMARKED = "unwatermarked"
+CkptKey = Tuple[str, int, int]  # (kind, task_index, sample_index)
 
 
-def _read_checkpoint(path: Path) -> dict[tuple[str, int], dict]:
+def _read_checkpoint(path: Path) -> Dict[CkptKey, dict]:
     """Load completed records, tolerating a truncated final line from a hard crash."""
-    done: dict[tuple[str, int], dict] = {}
+    done: Dict[CkptKey, dict] = {}
     if not path.exists():
         return done
     with open(path, "r", encoding="utf-8") as f:
@@ -65,25 +90,98 @@ def _read_checkpoint(path: Path) -> dict[tuple[str, int], dict]:
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
-                # Only the last line can be half-written; anything earlier is real corruption.
                 print(f"  [ckpt] discarding unparseable line {line_no} (crash mid-write)")
                 continue
-            done[(rec["kind"], rec["index"])] = rec
+            sample_index = int(rec.get("sample_index", 0))
+            done[(rec["kind"], int(rec["index"]), sample_index)] = rec
     return done
 
 
 def _append_checkpoint(path: Path, record: dict) -> None:
-    """Append one record durably: write + flush + fsync so a BSOD cannot lose it."""
+    """Append one record durably: write + flush + fsync so a crash cannot lose it."""
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
         f.flush()
         os.fsync(f.fileno())
 
 
-def run(args: argparse.Namespace) -> dict:
-    if args.attack != "none":
-        raise SystemExit("This checkpointed runner covers the clean (attack=none) setting only.")
+def _unit_seed(seed_base: int, kind: str, task_i: int, sample_j: int, n_samples: int) -> int:
+    """Deterministic per-unit seed so resume matches an uninterrupted run."""
+    kind_off = 0 if kind == WATERMARKED else 1
+    return seed_base + (task_i * n_samples + sample_j) * 2 + kind_off
 
+
+def _sample_indices(n_samples: int, detect_sample_index: Optional[int]) -> List[int]:
+    if detect_sample_index is None:
+        return list(range(n_samples))
+    if detect_sample_index < 0 or detect_sample_index >= n_samples:
+        raise ValueError(
+            f"--detect_sample_index {detect_sample_index} out of range "
+            f"for n_samples={n_samples}"
+        )
+    return [detect_sample_index]
+
+
+def _ckpt_path(args: argparse.Namespace) -> Path:
+    name = (
+        f"{args.algorithm}_{args.dataset}_{model_slug(args.model)}"
+        f"_n{args.n_samples}_m{args.max_samples}.jsonl"
+    )
+    return ensure_output_dir(f"{args.output_dir}/detect_ckpt") / name
+
+
+def _build_generations_payload(
+    dataset,
+    done: Dict[CkptKey, dict],
+    args: argparse.Namespace,
+    gens_path: Path,
+    n_tasks: int,
+) -> Dict[str, Any]:
+    """Assemble the shared generations JSON from checkpointed completions."""
+    tasks: List[Dict[str, Any]] = []
+    for i in range(n_tasks):
+        prompt = dataset.get_prompt(i)
+        reference = dataset.get_reference(i)
+        task_id = reference.get("task_id", i)
+        wm_list: List[str] = []
+        unwm_list: List[str] = []
+        for j in range(args.n_samples):
+            wm_rec = done.get((WATERMARKED, i, j))
+            unwm_rec = done.get((UNWATERMARKED, i, j))
+            # When only --detect_sample_index was run, other slots stay empty strings.
+            wm_list.append(wm_rec["text"] if wm_rec else "")
+            unwm_list.append(unwm_rec["text"] if unwm_rec else "")
+        tasks.append(
+            {
+                "task_id": task_id,
+                "prompt": prompt,
+                "reference": reference,
+                "watermarked": wm_list,
+                "unwatermarked": unwm_list,
+            }
+        )
+    return {
+        "meta": {
+            "algorithm": args.algorithm,
+            "dataset": args.dataset,
+            "model": args.model,
+            "n_samples": args.n_samples,
+            "seed": args.seed,
+            "max_new_tokens": args.max_new_tokens,
+            "config_path": args.config_path,
+            "temperature": args.temperature,
+            "dtype": resolve_dtype_name(args.dtype, args.device),
+            "completion_editors": list(CACHE_COMPLETION_EDITORS),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "path": str(gens_path),
+            "source": "run_detectability_ckpt",
+        },
+        "tasks": tasks,
+    }
+
+
+def run(args: argparse.Namespace) -> dict:
+    set_seed(args.seed)
     dataset = load_dataset(
         args.dataset,
         data_source=args.data_source,
@@ -91,64 +189,93 @@ def run(args: argparse.Namespace) -> dict:
         language=args.language,
         library=args.library,
         from_huggingface=args.from_huggingface,
+        mbpp_zero_shot=args.mbpp_zero_shot,
     )
-    prompts = list(dataset.prompts)[: args.max_samples]
+    n_tasks = dataset.prompt_nums
+    sample_js = _sample_indices(args.n_samples, args.detect_sample_index)
 
-    ckpt_path = ensure_output_dir(f"{args.output_dir}/detect_ckpt") / (
-        f"{args.algorithm}_n{args.max_samples}.jsonl"
-    )
+    ckpt_path = _ckpt_path(args)
+    if args.force_regenerate and ckpt_path.exists():
+        ckpt_path.unlink()
+        print(f"  [ckpt] removed {ckpt_path} (--force_regenerate)")
+
     done = _read_checkpoint(ckpt_path)
-    todo = [
-        (kind, i)
-        for i in range(len(prompts))
+    todo: List[Tuple[str, int, int]] = [
+        (kind, i, j)
+        for i in range(n_tasks)
+        for j in sample_js
         for kind in (WATERMARKED, UNWATERMARKED)
-        if (kind, i) not in done
+        if (kind, i, j) not in done
     ]
     print(f"checkpoint: {ckpt_path}")
-    print(f"  {len(done)} record(s) already complete, {len(todo)} remaining "
-          f"(of {2 * len(prompts)} total)")
+    print(
+        f"  {len(done)} record(s) already complete, {len(todo)} remaining "
+        f"(of {2 * n_tasks * len(sample_js)} targeted)"
+    )
 
-    payload_out = ensure_output_dir(f"{args.output_dir}/detectability/clean")
-    out_path = payload_out / f"{args.algorithm}_{args.dataset}_n{args.max_samples}.json"
+    gens_path = build_cache_path(
+        args.output_dir,
+        args.algorithm,
+        args.dataset,
+        args.model,
+        args.n_samples,
+        args.generations_path,
+    )
 
     if todo:
         transformers_config = load_code_model(
             args.model,
             device=args.device,
             max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
             dtype=args.dtype,
         )
         watermark = load_watermark(args.algorithm, transformers_config, args.config_path)
+        detect_watermark = maybe_wrap_gof(watermark, args)
+        attack_editors = build_attack_editors(args.attack, args.deletion_ratio)
 
         t0 = time.time()
-        for n, (kind, i) in enumerate(todo, 1):
-            # generate_watermarked_text draws its key seeds from the *global* RNG, so an
-            # uninterrupted run and a resumed run would otherwise diverge (a resume has
-            # made fewer prior draws). Pin the stream per sample index so the result set
-            # is identical either way, and reproducible across reruns.
-            torch.manual_seed(args.seed_base + i)
+        for n, (kind, i, j) in enumerate(todo, 1):
+            prompt = dataset.get_prompt(i)
+            # Pin RNG per unit so resume matches an uninterrupted run.
+            torch.manual_seed(_unit_seed(args.seed_base, kind, i, j, args.n_samples))
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(
+                    _unit_seed(args.seed_base, kind, i, j, args.n_samples)
+                )
+
             if kind == WATERMARKED:
-                text = watermark.generate_watermarked_text(prompts[i])
+                raw = watermark.generate_watermarked_text(prompt)
             else:
-                text = watermark.generate_unwatermarked_text(prompts[i])
-            score = watermark.detect_watermark(text, return_dict=True)["score"]
+                raw = watermark.generate_unwatermarked_text(prompt)
+            text = strip_prompt(raw, prompt)
+            score = _score_texts(detect_watermark, [text], attack_editors, prompt)[0]
+
             record = {
                 "kind": kind,
                 "index": i,
+                "sample_index": j,
                 "score": score,
                 "text": text,
                 "seconds": round(time.time() - t0, 1),
             }
             _append_checkpoint(ckpt_path, record)
-            done[(kind, i)] = record
-            print(f"  [{n}/{len(todo)}] {kind:<14} idx={i:<3} score={score:.6f} "
-                  f"({record['seconds']:.1f}s elapsed)", flush=True)
+            done[(kind, i, j)] = record
+            print(
+                f"  [{n}/{len(todo)}] {kind:<14} task={i:<3} sample={j:<2} "
+                f"score={score:.6g} ({record['seconds']:.1f}s elapsed)",
+                flush=True,
+            )
     else:
-        print("  nothing to do — all samples already checkpointed")
+        print("  nothing to do — all targeted samples already checkpointed")
 
-    # ---- aggregate ---------------------------------------------------------------
-    wm_scores = [done[(WATERMARKED, i)]["score"] for i in range(len(prompts))]
-    unwm_scores = [done[(UNWATERMARKED, i)]["score"] for i in range(len(prompts))]
+    # Scores in the same order as run_detectability (task-major, then sample).
+    wm_scores: List[float] = []
+    unwm_scores: List[float] = []
+    for i in range(n_tasks):
+        for j in sample_js:
+            wm_scores.append(float(done[(WATERMARKED, i, j)]["score"]))
+            unwm_scores.append(float(done[(UNWATERMARKED, i, j)]["score"]))
 
     reverse = resolve_reverse(args.algorithm, args.detector, args.reverse)
     calculator = DynamicThresholdSuccessRateCalculator(
@@ -159,54 +286,132 @@ def run(args: argparse.Namespace) -> dict:
     )
     metrics = calculator.calculate(wm_scores, unwm_scores)
 
-    # Orient scores so "higher = more watermarked" before scoring the ranking.
-    sign = -1.0 if reverse else 1.0
-    auroc = roc_auc_score(
-        [1] * len(wm_scores) + [0] * len(unwm_scores),
-        [sign * s for s in wm_scores] + [sign * s for s in unwm_scores],
-    )
+    # Persist shared generations cache (same path / schema as run_detectability).
+    gens_payload = _build_generations_payload(dataset, done, args, gens_path, n_tasks)
+    save_generations(gens_path, gens_payload)
+    print(f"Wrote generations: {gens_path}")
 
+    mode = "clean" if args.attack == "none" else "robustness"
     payload = {
         "rq": "RQ2",
-        "mode": "clean",
-        "attack": "none",
+        "mode": mode,
+        "attack": args.attack,
         "detector": args.detector,
+        "gof_test": args.gof_test if args.detector == "gof" else None,
+        "gof_alpha": args.gof_alpha if args.detector == "gof" else None,
         "algorithm": args.algorithm,
         "dataset": args.dataset,
         "model": args.model,
+        "dtype": resolve_dtype_name(args.dtype, args.device),
         "max_samples": args.max_samples,
+        "n_samples": args.n_samples,
+        "detect_sample_index": args.detect_sample_index,
+        "force_regenerate": args.force_regenerate,
+        "generations_path": str(gens_path),
+        "checkpoint_path": str(ckpt_path),
         "lower_score_is_watermarked": reverse,
         "metrics": metrics,
-        "auroc": round(float(auroc), 4),
+        "notes": (
+            "Checkpointed RQ2: TruncateTask completions, detect on completion only "
+            "(same logic as run_detectability). Per-unit JSONL under detect_ckpt/; "
+            "shared generations JSON written on completion/resume finish."
+        ),
         "wm_scores": wm_scores,
         "unwm_scores": unwm_scores,
     }
+
+    out_dir = ensure_output_dir(f"{args.output_dir}/detectability/{mode}")
+    det_tag = args.detector if args.detector == "native" else f"gof-{args.gof_test}"
+    out_path = out_dir / f"{args.algorithm}_{args.dataset}_{args.attack}_{det_tag}.json"
     write_json(out_path, payload)
-    print(f"\nWrote {out_path}")
-    print(metrics, f"auroc={payload['auroc']}")
+    print(f"Wrote {out_path}")
+    print(metrics)
     return payload
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="RQ2 clean detectability with per-sample crash recovery."
+        description=(
+            "RQ2 detectability with per-sample JSONL checkpointing "
+            "(same detection logic as run_detectability)."
+        )
     )
     add_shared_args(parser)
-    parser.add_argument("--attack", type=str, default="none")
-    parser.add_argument("--detector", type=str, default="native")
-    parser.add_argument("--reverse", type=str, default="auto")
-    parser.add_argument("--rule", type=str, default="best")
+    parser.add_argument(
+        "--attack",
+        type=str,
+        default="none",
+        choices=ATTACK_CHOICES,
+        help="Edit attack applied before detection (none = clean).",
+    )
+    parser.add_argument(
+        "--deletion_ratio",
+        type=float,
+        default=0.1,
+        help="WordDeletion ratio when --attack word_deletion.",
+    )
+    parser.add_argument(
+        "--detector_type",
+        "--detector",
+        dest="detector",
+        type=str,
+        default="native",
+        choices=DETECTOR_CHOICES,
+        help="native watermark detector or GoF (SynthID continuous).",
+    )
+    parser.add_argument(
+        "--gof_test",
+        type=str,
+        default="kuiper",
+        help=f"GoF test name when --detector gof. Suggested: {list(DEFAULT_GOF_TESTS)}.",
+    )
+    parser.add_argument(
+        "--gof_alpha",
+        type=float,
+        default=0.01,
+        help="Type-I level for GoF critical values (default 0.01).",
+    )
+    parser.add_argument(
+        "--gof_max_tokens",
+        type=int,
+        default=None,
+        help="Optional truncate pivots to this many tokens before GoF.",
+    )
+    parser.add_argument(
+        "--detect_sample_index",
+        type=int,
+        default=None,
+        help=(
+            "If set, only generate/score this sample index per task. "
+            "Default: all n_samples."
+        ),
+    )
+    parser.add_argument("--rule", type=str, default="best", choices=["best", "target_fpr"])
     parser.add_argument("--target_fpr", type=float, default=0.01)
+    parser.add_argument(
+        "--reverse",
+        type=str,
+        default="auto",
+        choices=["auto", "true", "false"],
+        help=(
+            "Score orientation for the success-rate calculator. 'auto' infers it from the "
+            "algorithm: p-value detectors (Unbiased/EXPEdit/ITSEdit) are lower-is-positive."
+        ),
+    )
     parser.add_argument(
         "--seed_base",
         type=int,
         default=1234,
-        help="Per-sample RNG seed base; sample i is generated under seed_base + i.",
+        help=(
+            "Per-unit RNG seed base; unit (kind, task i, sample j) uses "
+            "seed_base + (i*n_samples+j)*2 + kind_offset."
+        ),
     )
     return parser
 
 
 def main() -> None:
+    chdir_project_root()
     run(build_parser().parse_args())
 
 

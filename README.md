@@ -124,6 +124,35 @@ python -m experiments.run_detectability \
   --n_samples 20 --detect_sample_index 0
 ```
 
+**Prefer `run_detectability_ckpt` for large runs.** When you have many
+prompts and/or `n_samples` (e.g. full HumanEval × several generations,
+slow methods like EXPEdit/ITSEdit), use the checkpointed runner instead
+of plain `run_detectability`. It uses the **same** generation and
+detection logic (TruncateTask completions, completion-only detect,
+`resolve_reverse`, optional GoF), but appends each finished
+`(kind, task, sample)` unit to a JSONL file under `outputs/detect_ckpt/`
+with `fsync`, so a crash or interrupt loses at most the in-flight unit.
+When the run finishes (or on a successful resume), it also writes the
+shared `outputs/generations/` JSON for quality / reuse.
+
+```bash
+# Recommended for large or long-running RQ2 jobs
+python -m experiments.run_detectability_ckpt \
+  --algorithm KGW --dataset humaneval \
+  --max_samples 20 --n_samples 2 --detector native
+
+# Resume after interrupt / crash: re-run the *same* command (same
+# algorithm, dataset, model, n_samples, max_samples). Completed units
+# in outputs/detect_ckpt/...jsonl are skipped automatically.
+# Do *not* pass --force_regenerate unless you want to wipe the checkpoint.
+python -m experiments.run_detectability_ckpt \
+  --algorithm KGW --dataset humaneval \
+  --max_samples 20 --n_samples 2 --detector native
+```
+
+Use plain `run_detectability` for small smoke checks or when a full
+generation cache already exists and you only need a quick re-score.
+
 ### Score polarity (p-value detectors)
 
 Native detectors return their usual `score` field (no `-log(p)` transform):
@@ -209,7 +238,7 @@ python -m experiments.run_detectability \
   --detector gof --gof_test kuiper --gof_alpha 0.01
 ```
 
-Outputs: `outputs/generations/`, `outputs/quality/`, `outputs/detectability/{clean,robustness}/`, `outputs/mechanism/`, `outputs/practicality/`.
+Outputs: `outputs/generations/`, `outputs/quality/`, `outputs/detectability/{clean,robustness}/`, `outputs/detect_ckpt/` (JSONL from `run_detectability_ckpt`), `outputs/mechanism/`, `outputs/practicality/`.
 
 **RQ map:** RQ1 quality (Pass@k) · RQ2 detectability (+ robustness / GoF) · RQ3 mechanism · RQ4 practicality.
 
