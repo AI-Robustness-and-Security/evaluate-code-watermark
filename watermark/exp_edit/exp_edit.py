@@ -169,7 +169,7 @@ class EXPEdit(BaseWatermark):
 
             # assuming lower test values indicate presence of watermark
             p_val += null_result <= test_result
-            print(f"round: {i + 1}, good: {null_result > test_result}")
+            # print(f"round: {i + 1}, good: {null_result > test_result}")
 
         p_val = (p_val + 1.0) / (self.config.n_runs + 1.0)
 

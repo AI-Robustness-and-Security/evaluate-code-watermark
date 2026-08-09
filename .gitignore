@@ -15,6 +15,14 @@ env/
 dist/
 build/
 
+# Cython build artifacts (EXPEdit / ITSEdit)
+# Root-level build/ from setup.py; also build/ under each method's cython_files/
+# Keep tracked levenshtein.c sources; ignore build dirs and compiled extensions.
+watermark/**/cython_files/build/
+watermark/**/cython_files/*.so
+watermark/**/cython_files/*.html
+/levenshtein*.so
+
 # Tooling / IDE
 .pytest_cache/
 .mypy_cache/

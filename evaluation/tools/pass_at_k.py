@@ -92,11 +92,17 @@ def full_program_from_completion(reference: dict, completion: str) -> str:
     Build full program for code_eval: judger task (signature/prompt body) + completion.
 
     For HumanEval/MBPP, references['task'] is the generation prompt (or few-shot
-    prompt for MBPP). code-watermark postprocess returns prompt + body; we use
-    the same convention with the judger task string.
+    prompt for MBPP). Matches PassOrNotJudger: always insert a newline between
+    prompt and body when neither side already provides one (HumanEval prompts
+    often end with a closing ``\"\"\"`` with no trailing newline; postprocess may
+    also strip a leading newline from the completion).
     """
     task = reference.get("task", "")
     # Avoid double-prepending if completion already includes the task prefix.
-    if completion.startswith(task):
+    if task and completion.startswith(task):
         return completion
-    return task + completion
+    if not task:
+        return completion
+    if task.endswith("\n") or completion.startswith("\n"):
+        return task + completion
+    return task + "\n" + completion

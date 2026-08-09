@@ -299,7 +299,7 @@ class UnbiasedUtils:
         ## shape = (batch_size, seq_len - prefix_length, query_size)
         scores = torch.clamp(unclipped_scores.unsqueeze(-1), min_llr, max_llr)
         # Cast before numpy: model logits may be bfloat16/float16 (numpy lacks bf16).
-        scores = scores[0].detach().float().cpu().numpy()
+        # scores = scores[0].detach().float().cpu().numpy()
 
         # .float() first: numpy has no bfloat16/float16 bridge, and code models such as
         # Qwen2.5-Coder load in bfloat16 by default, so a direct np.array() on the tensor
@@ -307,7 +307,7 @@ class UnbiasedUtils:
         # .astype(float64): the clamped LLRs can be large, and summing them over the
         # sequence in float32 overflows (RuntimeWarning: overflow encountered in reduce),
         # which corrupts the grid-search sum and the resulting p-value.
-        # scores = scores[0].detach().float().cpu().numpy().astype(np.float64) # This line was commented out.
+        scores = scores[0].detach().float().cpu().numpy().astype(np.float64) # This line was commented out.
         
         labels = np.array(labels[0].cpu())
         
@@ -332,7 +332,7 @@ class UnbiasedUtils:
         ## Theorem 9: p <= A * e^(-t)
         p_val = n * np.exp(-final_score)
         
-        return p_val, highlight_values
+        return float(p_val), highlight_values # added float() to convert p_val to float
 
 class UnbiasedLogitsProcessor(LogitsProcessor):
     """LogitsProcessor for DiP algorithm, process logits to add watermark."""

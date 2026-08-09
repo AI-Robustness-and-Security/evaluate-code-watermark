@@ -36,12 +36,23 @@ cd evaluate-code-watermark
 pip install -r requirements.txt
 ```
 
-**EXPEdit / ITSEdit:** build Cython extensions once if `levenshtein` import fails:
+**EXPEdit / ITSEdit:** build Cython extensions once if `levenshtein` import fails. From each method’s `cython_files/` directory, run:
 
 ```bash
-cd watermark/exp_edit/cython_files && python setup.py build_ext --inplace && cd -
-cd watermark/its_edit/cython_files && python setup.py build_ext --inplace && cd -
+cd watermark/exp_edit/cython_files
+# If needed, edit setup.py so cythonize(...) points at the local module
+# (e.g. 'levenshtein.pyx' instead of a repo-root path like
+# 'watermark/exp_edit/cython_files/levenshtein.pyx'), then:
+python3 setup.py build_ext --inplace
+cd -
+
+cd watermark/its_edit/cython_files
+# Same local path edit in setup.py if the build cannot find the .pyx, then:
+python3 setup.py build_ext --inplace
+cd -
 ```
+
+Do not commit local `setup.py` path edits unless you intend to change the default for everyone; they are a common fix when building in-place from `cython_files/`.
 
 **GoF:** needs `numpy` and `scipy` (listed in `requirements.txt`).
 
@@ -60,60 +71,88 @@ python -m experiments.run_detectability \
   --n_samples 2 --max_samples 5 \
   --detector gof --dtype bfloat16
 
-# Original discrete MarkLLM SynthID: set g_distribution to bernoulli in config
+# Please use this for now: Original discrete MarkLLM SynthID: set g_distribution to bernoulli in config
 python -m experiments.run_detectability \
   --algorithm SynthID --dataset humaneval --attack none \
-  --detector native --config_path config/SynthID.json
+  --detector native --detect_sample_index 0
 ```
 
 ## Pass@k and shared generations (RQ1 / RQ2)
 
-Quality and detectability share one generation cache so watermarked / unwatermarked samples are not regenerated.
+Quality and detectability share one generation cache under
+`outputs/generations/{algorithm}_{dataset}_{model}_n{n_samples}.json`.
 
-1. **Generate** (or let quality/detectability generate-on-miss):
+You do **not** need to run `run_generate.py` first. Both
+`run_quality.py` and `run_detectability.py` call `generate_or_load`:
+on a cache miss (or with `--force_regenerate`) they generate WM/unWM
+completions, save them to that path, then continue. Optional standalone
+generation:
+
 ```bash
 python -m experiments.run_generate \
   --algorithm KGW --dataset humaneval --model bigcode/starcoder2-7b \
   --n_samples 20 --max_samples 20 --temperature 0.2 --seed 42
 ```
-Cache path: `outputs/generations/{algorithm}_{dataset}_{model}_n{n_samples}.json`
 
-2. **Quality — unbiased Pass@k** (Chen et al. Fig. 3 via HF `code_eval`; HumanEval / MBPP):
+**Quality — unbiased Pass@k** (Chen et al. Fig. 3 via HF `code_eval`; HumanEval / MBPP):
+
 ```bash
 export HF_ALLOW_CODE_EVAL=1
 python -m experiments.run_quality \
-  --algorithm KGW --dataset humaneval --n_samples 20 --pass_k 1 10 \
+  --algorithm KGW --dataset humaneval --max_samples 10 --n_samples 2 --pass_k 1 2 \
   --reuse_generations
 ```
 
-3. **Detectability** (reuses the same cache):
+**Detectability** (generate-on-miss / reuse the same cache; scores
+prompt-stripped completions only, matching MarkLLM’s detection pipeline):
+
 ```bash
+# Generates and saves outputs/generations/... if missing, then detects
 python -m experiments.run_detectability \
   --algorithm KGW --dataset humaneval --attack none \
-  --n_samples 20 --reuse_generations
-# Score only sample 0 per task (faster):
-python -m experiments.run_detectability ... --detect_sample_index 0
+  --n_samples 20 --max_samples 20 --detector native
+
+# Force overwrite the generation cache, then detect
+python -m experiments.run_detectability \
+  --algorithm KGW --dataset humaneval --attack none \
+  --n_samples 20 --force_regenerate
+
+# With n_samples > 1, score every sample by default. To score only the
+# i-th sample per prompt (0-based), use --detect_sample_index:
+python -m experiments.run_detectability \
+  --algorithm KGW --dataset humaneval --attack none \
+  --n_samples 20 --detect_sample_index 0
 ```
 
-RQ2 scores are always **higher-is-watermarked**. P-value detectors (**Unbiased**, **EXPEdit**, **ITSEdit**) return `score = -log(p_value)` plus raw `p_value`; KGW / SWEET / SynthID / PF already use higher-is-WM statistics. Metrics in the JSON include:
+### Score polarity (p-value detectors)
 
-- **`auroc`** — threshold-free ranking quality
-- **`at_target_fpr`** — TPR / FPR / F1 at empirical FPR ≤ `--target_fpr` (default **0.01**; primary dynamic cut)
-- **`at_fixed_threshold`** — native config decision (`z_threshold` / `threshold` / `p_threshold`)
-- **`at_best_f1`** — in-sample F1-maximizing oracle (**reference only**; can look optimistic / weird on tiny N)
+Native detectors return their usual `score` field (no `-log(p)` transform):
 
-Default `--rule target_fpr` labels `metrics.primary` as the target-FPR block; use `--rule best` only if you want the oracle cut as primary.
+- **KGW / SWEET / SynthID / PF** — higher score ⇒ more watermarked.
+- **Unbiased / EXPEdit / ITSEdit** — score is a **p-value**; lower ⇒ more watermarked.
 
-Change the operating FPR with `--target_fpr` (e.g. 5% or 10% instead of 1%):
+`run_detectability.py` keeps those raw scores and passes
+`reverse=True` into `DynamicThresholdSuccessRateCalculator` via
+`resolve_reverse(...)` when `--reverse auto` (default) and the algorithm
+is in `{Unbiased, EXPEdit, ITSEdit}`. That orients TPR / F1 / FPR / ACC
+(and any ranking / AUROC-style evaluation that respects `reverse`) so
+lower p-values count as the positive class — without converting scores
+to `-log(p_value)`. Override with `--reverse true` / `--reverse false`
+if needed. The JSON field `lower_score_is_watermarked` records the choice.
+
+`--rule` selects the dynamic threshold rule (`best` or `target_fpr`);
+with `target_fpr`, set the operating false-positive rate via `--target_fpr`
+(default `0.01`):
 
 ```bash
 python -m experiments.run_detectability \
   --algorithm KGW --dataset humaneval --attack none \
-  --n_samples 20 --reuse_generations --target_fpr 0.05
+  --n_samples 20 --reuse_generations --rule target_fpr --target_fpr 0.05
 
 python -m experiments.run_detectability \
   --algorithm Unbiased --dataset humaneval --attack none \
-  --reuse_generations --target_fpr 0.1
+  --n_samples 2 --max_samples 10 --detect_sample_index 0 \
+  --reuse_generations --rule target_fpr --target_fpr 0.1
 ```
 
 ### Running EXPEdit, ITSEdit, and PF
@@ -121,22 +160,21 @@ python -m experiments.run_detectability \
 Same RQ runners as other algorithms; build Cython for the edit methods first (see Install).
 
 ```bash
-# EXP-Edit (p-value detector → score=-log(p); config/EXPEdit.json)
-python -m experiments.run_generate \
-  --algorithm EXPEdit --dataset humaneval --n_samples 2 --max_samples 5
+# EXP-Edit (p-value + reverse=True; config/EXPEdit.json)
+# No separate run_generate needed — detectability saves the cache.
 python -m experiments.run_detectability \
   --algorithm EXPEdit --dataset humaneval --attack none \
-  --n_samples 2 --max_samples 5 --reuse_generations --detector native
+  --n_samples 2 --max_samples 5 --detector native
 
 # ITS-Edit (same polarity convention; config/ITSEdit.json)
 python -m experiments.run_detectability \
   --algorithm ITSEdit --dataset humaneval --attack none \
-  --n_samples 2 --max_samples 5 --reuse_generations --detector native
+  --n_samples 2 --max_samples 5 --detector native
 
 # Permute-and-Flip (higher-is-WM score already; config/PF.json)
 python -m experiments.run_detectability \
   --algorithm PF --dataset humaneval --attack none \
-  --n_samples 2 --max_samples 5 --reuse_generations --detector native
+  --n_samples 2 --max_samples 5 --detector native
 ```
 
 Defaults: `--n_samples 20`, `--pass_k 1 10`, `--temperature 0.2`, `--reuse_generations`, `--target_fpr 0.01`. Use `--force_regenerate` to overwrite the cache. `PassOrNotJudger` remains available via `--pass1_judger` for a single-sample smoke check.
@@ -156,7 +194,7 @@ Prompts and references follow [code-watermark](../code-watermark) `lm_eval` task
 
 Run from `evaluate-code-watermark/`.
 
-Shared flags include: `--algorithm`, `--dataset`, `--model`, `--dtype` (default `bfloat16`), `--n_samples`, `--pass_k`, `--temperature`, `--seed`, `--reuse_generations` / `--force_regenerate`, `--generations_path`, `--from_huggingface`, `--mbpp_zero_shot`, … Device/dtype are independent of `--detector native` vs `gof`.
+Shared flags include: `--algorithm`, `--dataset`, `--model`, `--dtype` (default `bfloat16`), `--n_samples`, `--pass_k`, `--temperature`, `--seed`, `--reuse_generations` / `--force_regenerate`, `--generations_path`, `--detect_sample_index` (RQ2: score the `i`-th sample per prompt when `n_samples > 1`), `--from_huggingface`, `--mbpp_zero_shot`, … Device/dtype are independent of `--detector native` vs `gof`.
 
 ```bash
 # RQ3 — length / entropy vs detection
@@ -195,4 +233,4 @@ python -m unittest \
 
 ## Status
 
-Pass@k + shared generations are wired for HumanEval/MBPP. DS-1000 harness, HumanEvalPack OctoPack, and EXPEdit/ITSEdit GoF pivots are follow-ups.
+Pass@k + shared generations are wired for HumanEval/MBPP. `run_detectability` / `run_quality` generate-on-miss into `outputs/generations/`. P-value detectors use `resolve_reverse` (not `-log(p)`). DS-1000 harness, HumanEvalPack OctoPack, and EXPEdit/ITSEdit GoF pivots are follow-ups.

@@ -113,7 +113,10 @@ def run(args: argparse.Namespace) -> dict:
 
     if todo:
         transformers_config = load_code_model(
-            args.model, device=args.device, max_new_tokens=args.max_new_tokens
+            args.model,
+            device=args.device,
+            max_new_tokens=args.max_new_tokens,
+            dtype=args.dtype,
         )
         watermark = load_watermark(args.algorithm, transformers_config, args.config_path)
 

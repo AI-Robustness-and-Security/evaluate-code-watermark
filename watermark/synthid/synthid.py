@@ -46,7 +46,6 @@ class SynthIDConfig(BaseConfig):
         self.num_leaves = self.config_dict['num_leaves']
         # Continuous U[0,1] g-values (GoF paper) vs discrete Bernoulli(0.5) (MarkLLM default).
         self.g_distribution = self.config_dict.get('g_distribution', 'bernoulli')
-        self.repeat_mask = int(self.config_dict.get('repeat_mask', 1))
 
         # Validate detect mode
         if self.watermark_mode not in ['distortionary', 'non-distortionary']:
@@ -369,16 +368,11 @@ class SynthIDLogitsProcessor(LogitsProcessor):
                 self.config.g_distribution, scores_top_k, g_values
             )
 
-            if self.config.repeat_mask == 1:
-                hash_context = hash_context[:, None]
-                is_repeated = (self.state["context_history"] == hash_context).any(dim=1, keepdim=True)
-                self.state["context_history"] = torch.cat(
-                    (hash_context, self.state["context_history"]), dim=1
-                )[:, :-1]
-            else:
-                is_repeated = torch.tensor(
-                    [False] * batch_size, device=self.device
-                ).unsqueeze(1)
+            hash_context = hash_context[:, None]
+            is_repeated = (self.state["context_history"] == hash_context).any(dim=1, keepdim=True)
+            self.state["context_history"] = torch.cat(
+                (hash_context, self.state["context_history"]), dim=1
+            )[:, :-1]
 
         elif self.config.watermark_mode == "distortionary":
             # Update scores based on g values
@@ -643,12 +637,12 @@ class SynthID(BaseWatermark):
             eos_token_id=self.config.generation_tokenizer.eos_token_id
         )[:, self.config.ngram_len - 1:]
         
-        if self.config.watermark_mode == "non-distortionary" and self.config.repeat_mask == 1:
+        if self.config.watermark_mode == "non-distortionary":
             context_repetition_mask = self.logits_processor.compute_context_repetition_mask(
                 input_ids=encoded_text
             )
             combined_mask = context_repetition_mask * eos_mask
-        else:
+        elif self.config.watermark_mode == "distortionary":
             combined_mask = eos_mask
         
         # Calculate mean score

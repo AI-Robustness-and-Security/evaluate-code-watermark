@@ -68,6 +68,34 @@ class TestPassAtK(unittest.TestCase):
             "def foo():\n    return 1\n",
         )
 
+    def test_full_program_inserts_newline_after_docstring(self):
+        # HumanEval prompts often end at """ with no trailing newline; body may
+        # also have had a leading \\n stripped by CodeGenerationTextEditor.
+        ref = {
+            "task": 'def foo():\n    """doc"""',
+        }
+        prog = full_program_from_completion(ref, "    return 1\n")
+        self.assertEqual(prog, 'def foo():\n    """doc"""\n    return 1\n')
+        compile(prog, "<test>", "exec")
+
+    def test_code_generation_editor_keeps_blank_lines_in_body(self):
+        from evaluation.tools.text_editor import CodeGenerationTextEditor
+
+        body = (
+            "    for x in xs:\n"
+            "        if x:\n"
+            "            return True\n"
+            "\n"
+            "    return False\n"
+            "\n"
+            "\n"
+            "def main():\n"
+            "    pass\n"
+        )
+        edited = CodeGenerationTextEditor().edit(body, None)
+        self.assertIn("return False", edited)
+        self.assertNotIn("def main", edited)
+
 
 if __name__ == "__main__":
     unittest.main()

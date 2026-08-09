@@ -13,8 +13,13 @@ from typing import Any, Dict, List, Optional
 
 from tqdm import tqdm
 
-from evaluation.tools.text_editor import CodeGenerationTextEditor, TruncateTaskTextEditor
+from evaluation.tools.text_editor import TruncateTaskTextEditor
 from experiments.common import ensure_output_dir, write_json
+
+# Shared cache stores prompt-stripped completions only (MarkLLM TruncateTask).
+# RQ1 (Pass@k) applies CodeGenerationTextEditor at eval time; RQ2 detects on
+# these completions as-is — matching WatermarkedTextDetectionPipeline.
+CACHE_COMPLETION_EDITORS = ("TruncateTaskTextEditor",)
 
 
 def model_slug(model_name: str) -> str:
@@ -49,11 +54,9 @@ def save_generations(path: str | Path, payload: Dict[str, Any]) -> Path:
     return write_json(path, payload)
 
 
-def _edit_completion(text: str, prompt: str) -> str:
-    editors = [TruncateTaskTextEditor(), CodeGenerationTextEditor()]
-    for editor in editors:
-        text = editor.edit(text, prompt)
-    return text
+def strip_prompt(text: str, prompt: str) -> str:
+    """Strip the generation prompt (same as TruncateTaskTextEditor)."""
+    return TruncateTaskTextEditor().edit(text, prompt)
 
 
 def generate_samples_for_dataset(
@@ -65,7 +68,8 @@ def generate_samples_for_dataset(
     """
     Generate n_samples watermarked and unwatermarked completions per prompt.
 
-    Stores post-edited completions (prompt stripped + CodeGenerationTextEditor).
+    Stores TruncateTask completions (prompt stripped). Does not apply
+    CodeGenerationTextEditor — that is quality-only postprocessing.
     """
     tasks: List[Dict[str, Any]] = []
     indices = range(dataset.prompt_nums)
@@ -81,8 +85,8 @@ def generate_samples_for_dataset(
         for _ in range(n_samples):
             wm_raw = watermark.generate_watermarked_text(prompt)
             unwm_raw = watermark.generate_unwatermarked_text(prompt)
-            wm_list.append(_edit_completion(wm_raw, prompt))
-            unwm_list.append(_edit_completion(unwm_raw, prompt))
+            wm_list.append(strip_prompt(wm_raw, prompt))
+            unwm_list.append(strip_prompt(unwm_raw, prompt))
 
         tasks.append(
             {
@@ -158,6 +162,7 @@ def generate_or_load(
             "config_path": config_path,
             "temperature": temperature,
             "dtype": dtype,
+            "completion_editors": list(CACHE_COMPLETION_EDITORS),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "path": str(path),
         },

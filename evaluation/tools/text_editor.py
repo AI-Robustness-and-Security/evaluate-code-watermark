@@ -478,10 +478,19 @@ class CodeGenerationTextEditor(TextEditor):
         super().__init__()
 
     def edit(self, text: str, reference=None):
-        """Process the code generation output, removing the extra parts."""
+        """Keep the first function body; drop trailing model continuations.
+
+        Cuts before a new top-level ``def`` / ``class`` / ``if __name__`` block
+        rather than at the first blank line, so blank lines inside a correct
+        HumanEval body (e.g. before a final ``return``) are preserved.
+        """
         text = text.lstrip("\n")
-        text = text.split("\n\n")[0]
-        return text
+        cut = len(text)
+        for marker in ("\n\ndef ", "\n\nclass ", "\n\nif __name__"):
+            idx = text.find(marker)
+            if idx != -1:
+                cut = min(cut, idx)
+        return text[:cut]
 
 
 class BackTranslationTextEditor(TextEditor):

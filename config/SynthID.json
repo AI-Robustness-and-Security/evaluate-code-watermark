@@ -11,7 +11,6 @@
     "sampling_table_seed": 0,
     "watermark_mode": "non-distortionary",
     "g_distribution": "bernoulli",
-    "repeat_mask": 0,
     "num_leaves": 2,
     "context_history_size": 1024,
     "detector_type": "mean",

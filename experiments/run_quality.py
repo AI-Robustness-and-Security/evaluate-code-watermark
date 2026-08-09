@@ -34,6 +34,7 @@ from evaluation.tools.pass_at_k import (
     code_eval_reference_string,
     full_program_from_completion,
 )
+from evaluation.tools.text_editor import CodeGenerationTextEditor
 from evaluation.tools.text_quality_analyzer import PassOrNotJudger
 from experiments.common import (
     add_shared_args,
@@ -58,6 +59,11 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _quality_postprocess(completion: str) -> str:
+    """Apply CodeGenerationTextEditor (not stored in shared cache; detect uses raw)."""
+    return CodeGenerationTextEditor().edit(completion, None)
+
+
 def _predictions_and_references(cache: Dict[str, Any], which: str) -> tuple[List[List[str]], List[str]]:
     """Build code_eval predictions (full programs) and reference strings."""
     predictions: List[List[str]] = []
@@ -65,7 +71,7 @@ def _predictions_and_references(cache: Dict[str, Any], which: str) -> tuple[List
     for task in cache["tasks"]:
         ref = task["reference"]
         references.append(code_eval_reference_string(ref))
-        completions = task[which]
+        completions = [_quality_postprocess(c) for c in task[which]]
         predictions.append(
             [full_program_from_completion(ref, comp) for comp in completions]
         )
@@ -93,8 +99,8 @@ def _pass1_judger_smoke(cache: Dict[str, Any]) -> Dict[str, float]:
     unwm_scores = []
     for task in cache["tasks"]:
         ref = task["reference"]
-        wm0 = task["watermarked"][0] if task["watermarked"] else ""
-        unwm0 = task["unwatermarked"][0] if task["unwatermarked"] else ""
+        wm0 = _quality_postprocess(task["watermarked"][0]) if task["watermarked"] else ""
+        unwm0 = _quality_postprocess(task["unwatermarked"][0]) if task["unwatermarked"] else ""
         wm_scores.append(judger.analyze(wm0, ref))
         unwm_scores.append(judger.analyze(unwm0, ref))
     return {
