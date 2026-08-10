@@ -322,7 +322,14 @@ def run(args: argparse.Namespace) -> dict:
 
     out_dir = ensure_output_dir(f"{args.output_dir}/detectability/{mode}")
     det_tag = args.detector if args.detector == "native" else f"gof-{args.gof_test}"
-    out_path = out_dir / f"{args.algorithm}_{args.dataset}_{args.attack}_{det_tag}.json"
+    if args.rule == "target_fpr":
+        rule_tag = f"target_fpr{args.target_fpr:g}"
+    else:
+        rule_tag = args.rule
+    out_path = (
+        out_dir
+        / f"{args.algorithm}_{args.dataset}_{args.attack}_{det_tag}_{rule_tag}.json"
+    )
     write_json(out_path, payload)
     print(f"Wrote {out_path}")
     print(metrics)
