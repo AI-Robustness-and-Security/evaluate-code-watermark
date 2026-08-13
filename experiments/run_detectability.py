@@ -42,7 +42,10 @@ from tqdm import tqdm
 
 from detection.gof.adapter import DEFAULT_GOF_TESTS, GOF_STUB_ALGORITHMS, GOF_SUPPORTED_ALGORITHMS
 from detection.gof.wrapper import WatermarkWithGoFDetection
-from evaluation.tools.success_rate_calculator import DynamicThresholdSuccessRateCalculator
+from evaluation.tools.success_rate_calculator import (
+    DynamicThresholdSuccessRateCalculator,
+    FundamentalSuccessRateCalculator,
+)
 from evaluation.tools.text_editor import TextEditor, WordDeletion
 from experiments.common import (
     add_shared_args,
@@ -58,6 +61,8 @@ from experiments.generation_cache import build_cache_path, generate_or_load
 
 ATTACK_CHOICES = ["none", "word_deletion"]
 DETECTOR_CHOICES = ["native", "gof"]
+THRESHOLD_MODE_CHOICES = ["dynamic", "fixed"]
+METRIC_LABELS = ["TPR", "F1", "FPR", "ACC"]
 
 # Algorithms whose native detect_watermark returns a p-value, i.e. LOWER scores indicate a
 # watermark (`is_watermarked = p_val < p_threshold`). DynamicThresholdSuccessRateCalculator
@@ -86,6 +91,120 @@ def resolve_reverse(algorithm: str, detector: str, override: str = "auto") -> bo
     if detector == "gof":
         return False
     return algorithm in LOWER_SCORE_IS_WATERMARKED
+
+
+def config_fixed_threshold(watermark=None, algorithm: Optional[str] = None, config_path: Optional[str] = None) -> Optional[float]:
+    """Native detector cut from a loaded watermark or its JSON config file."""
+    cfg_obj = getattr(watermark, "config", None) if watermark is not None else None
+    if cfg_obj is not None:
+        for attr in ("threshold", "z_threshold", "p_threshold"):
+            value = getattr(cfg_obj, attr, None)
+            if value is not None:
+                return float(value)
+    from utils.utils import load_config_file
+
+    path = config_path or (f"config/{algorithm}.json" if algorithm else None)
+    if not path:
+        return None
+    cfg = load_config_file(path)
+    for key in ("threshold", "z_threshold", "p_threshold"):
+        if cfg.get(key) is not None:
+            return float(cfg[key])
+    return None
+
+
+def resolve_fixed_threshold(args: argparse.Namespace, watermark=None) -> float:
+    """CLI ``--fixed_threshold`` overrides the algorithm config cut."""
+    if args.fixed_threshold is not None:
+        return float(args.fixed_threshold)
+    cfg_thr = config_fixed_threshold(
+        watermark,
+        algorithm=getattr(args, "algorithm", None),
+        config_path=getattr(args, "config_path", None),
+    )
+    if cfg_thr is not None:
+        return cfg_thr
+    raise ValueError(
+        "--threshold_mode fixed needs a cut: pass --fixed_threshold, or use an "
+        "algorithm config with threshold / z_threshold / p_threshold."
+    )
+
+
+def compute_detectability_metrics(
+    args: argparse.Namespace,
+    wm_scores: List[float],
+    unwm_scores: List[float],
+    watermark,
+    reverse: bool,
+) -> dict:
+    """TPR/FPR via dynamic ROC/F1 search, or a single config/CLI fixed cut."""
+    if args.threshold_mode == "fixed":
+        threshold = resolve_fixed_threshold(args, watermark)
+        calculator = FundamentalSuccessRateCalculator(
+            labels=METRIC_LABELS, reverse=reverse
+        )
+        metrics = calculator.calculate(
+            wm_scores, unwm_scores, threshold=threshold
+        )
+        metrics["threshold"] = float(threshold)
+        metrics["threshold_mode"] = "fixed"
+        metrics["threshold_source"] = (
+            "cli" if args.fixed_threshold is not None else "config"
+        )
+        return metrics
+
+    calculator = DynamicThresholdSuccessRateCalculator(
+        labels=METRIC_LABELS,
+        rule=args.rule,
+        target_fpr=args.target_fpr,
+        reverse=reverse,
+    )
+    metrics = calculator.calculate(wm_scores, unwm_scores)
+    metrics["threshold_mode"] = "dynamic"
+    metrics["rule"] = args.rule
+    if args.rule == "target_fpr":
+        metrics["target_fpr"] = float(args.target_fpr)
+    return metrics
+
+
+def metrics_output_tag(args: argparse.Namespace, metrics: dict) -> str:
+    """Filename suffix for the detectability JSON."""
+    if args.threshold_mode == "fixed":
+        return f"fixed{metrics['threshold']:g}"
+    if args.rule == "target_fpr":
+        return f"target_fpr{args.target_fpr:g}"
+    return args.rule
+
+
+def add_threshold_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--threshold_mode",
+        type=str,
+        default="dynamic",
+        choices=THRESHOLD_MODE_CHOICES,
+        help=(
+            "How TPR/FPR are computed. 'dynamic' searches a cut "
+            "(--rule best | target_fpr). 'fixed' uses FundamentalSuccessRateCalculator "
+            "at --fixed_threshold or the algorithm config threshold."
+        ),
+    )
+    parser.add_argument(
+        "--rule",
+        type=str,
+        default="best",
+        choices=["best", "target_fpr"],
+        help="Dynamic-mode rule: in-sample best F1, or TPR at FPR ≤ --target_fpr.",
+    )
+    parser.add_argument("--target_fpr", type=float, default=0.01)
+    parser.add_argument(
+        "--fixed_threshold",
+        type=float,
+        default=None,
+        help=(
+            "Score cut for --threshold_mode fixed (overrides config). "
+            "SynthID: mean g-value; KGW/SWEET: z; Unbiased/EXPEdit/ITSEdit: p-value."
+        ),
+    )
 
 
 def build_attack_editors(attack: str, deletion_ratio: float) -> List[TextEditor]:
@@ -137,13 +256,19 @@ def _select_texts(samples: List[str], detect_sample_index: Optional[int]) -> Lis
 def _score_texts(
     watermark, texts: List[str], editors: List[TextEditor], prompt: str
 ) -> List[float]:
-    """Score cached completions only (no prompt prepend — matches MarkLLM pipeline)."""
+    """Score cached completions only (no prompt prepend — matches MarkLLM pipeline).
+
+    Texts marked ``invalid`` by the detector (e.g. SynthID length ``<= ngram_len``)
+    are skipped and omitted from the returned list.
+    """
     scores: List[float] = []
     for text in texts:
         edited = text
         for editor in editors:
             edited = editor.edit(edited, prompt)
         result = watermark.detect_watermark(edited, return_dict=True)
+        if result.get("invalid") or result.get("score") is None:
+            continue
         # Cast: some detectors return numpy scalars; calculator requires built-in float.
         scores.append(float(result["score"]))
     return scores
@@ -201,21 +326,40 @@ def run_detectability(args: argparse.Namespace) -> dict:
 
     wm_scores: List[float] = []
     unwm_scores: List[float] = []
+    n_considered = 0
+    n_skipped = 0
+    n_skipped_watermarked = 0
+    n_skipped_unwatermarked = 0
     for task in tqdm(cache["tasks"], desc="Detecting", leave=True):
         prompt = task["prompt"]
         wm_texts = _select_texts(task["watermarked"], args.detect_sample_index)
         unwm_texts = _select_texts(task["unwatermarked"], args.detect_sample_index)
-        wm_scores.extend(_score_texts(detect_watermark, wm_texts, attack_editors, prompt))
-        unwm_scores.extend(_score_texts(detect_watermark, unwm_texts, attack_editors, prompt))
+        # Pair by sample index so a short WM/unWM skip does not desync lists.
+        for wm_text, unwm_text in zip(wm_texts, unwm_texts):
+            n_considered += 1
+            wm_scored = _score_texts(detect_watermark, [wm_text], attack_editors, prompt)
+            unwm_scored = _score_texts(
+                detect_watermark, [unwm_text], attack_editors, prompt
+            )
+            if not wm_scored:
+                n_skipped_watermarked += 1
+            if not unwm_scored:
+                n_skipped_unwatermarked += 1
+            if not wm_scored or not unwm_scored:
+                n_skipped += 1
+                continue
+            wm_scores.append(wm_scored[0])
+            unwm_scores.append(unwm_scored[0])
+    print(
+        f"Skipped {n_skipped}/{n_considered} sample pair(s) "
+        f"(wm={n_skipped_watermarked}, unwm={n_skipped_unwatermarked}; "
+        f"detector invalid / length <= ngram_len)."
+    )
 
     reverse = resolve_reverse(args.algorithm, args.detector, args.reverse)
-    calculator = DynamicThresholdSuccessRateCalculator(
-        labels=["TPR", "F1", "FPR", "ACC"],
-        rule=args.rule,
-        target_fpr=args.target_fpr,
-        reverse=reverse,
+    metrics = compute_detectability_metrics(
+        args, wm_scores, unwm_scores, watermark, reverse
     )
-    metrics = calculator.calculate(wm_scores, unwm_scores)
 
     mode = "clean" if args.attack == "none" else "robustness"
     payload = {
@@ -235,10 +379,16 @@ def run_detectability(args: argparse.Namespace) -> dict:
         "force_regenerate": args.force_regenerate,
         "generations_path": str(gens_path),
         "lower_score_is_watermarked": reverse,
+        "threshold_mode": args.threshold_mode,
+        "n_considered": n_considered,
+        "n_scored": len(wm_scores),
+        "n_skipped": n_skipped,
+        "n_skipped_watermarked": n_skipped_watermarked,
+        "n_skipped_unwatermarked": n_skipped_unwatermarked,
         "metrics": metrics,
         "notes": (
-            "Scores from shared generation cache (TruncateTask completions; "
-            "detect on completion only, matching MarkLLM detection pipeline). "
+            "Scores from shared generation cache (TruncateTask + dataset stop "
+            "postprocess; detect on completion only). "
             "Generate-on-miss; --force_regenerate overwrites outputs/generations/."
         ),
         "wm_scores": wm_scores,
@@ -247,10 +397,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
 
     out_dir = ensure_output_dir(f"{args.output_dir}/detectability/{mode}")
     det_tag = args.detector if args.detector == "native" else f"gof-{args.gof_test}"
-    if args.rule == "target_fpr":
-        rule_tag = f"target_fpr{args.target_fpr:g}"
-    else:
-        rule_tag = args.rule
+    rule_tag = metrics_output_tag(args, metrics)
     out_path = (
         out_dir
         / f"{args.algorithm}_{args.dataset}_{args.attack}_{det_tag}_{rule_tag}.json"
@@ -319,8 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
             "one-gen-per-prompt MarkLLM pipeline). Default: score all n_samples."
         ),
     )
-    parser.add_argument("--rule", type=str, default="best", choices=["best", "target_fpr"])
-    parser.add_argument("--target_fpr", type=float, default=0.01)
+    add_threshold_args(parser)
     parser.add_argument(
         "--reverse",
         type=str,

@@ -82,6 +82,67 @@ python -m experiments.run_detectability \
 Quality and detectability share one generation cache under
 `outputs/generations/{algorithm}_{dataset}_{model}_n{n_samples}.json`.
 
+Each task entry has **`watermarked` / `unwatermarked` as lists of length
+`n_samples`** (independent samples for the same prompt)—not one long
+multi-line generation. Inspect `tasks[i].watermarked[j]` for a single
+completion.
+
+Generation uses **code-watermark-style stop criteria** (HF
+`StoppingCriteria` on `generate`) plus **dataset-specific postprocess**
+on the prompt-stripped completion. Detectability scores those truncated
+bodies so trailing prompt-repeats do not inflate KGW/SWEET scores.
+Re-run with `--force_regenerate` (or delete old generation /
+`detect_ckpt` files) if your cache predates this behavior. For an
+existing long run, prefer
+`python -m scripts.postprocess_generations_cache --input … --inplace`
+(keep a backup) then re-score with `--reuse_generations` instead of
+regenerating.
+
+### HumanEval: function-body completion, stop words, Pass@k vs detect
+
+HumanEval is **not** “write a whole file.” Each prompt already contains
+imports, the function signature, and the docstring (including `>>>`
+doctests). The model fills in the **indented body**. Gold solutions look
+like `    for idx, elem in enumerate(numbers):` — they do not re-emit
+`def has_close_elements(...)`.
+
+Stop truncation (`evaluation/tools/code_completion.py`) cuts the
+**completion only** at the earliest **literal** stop string (same idea as
+`code-watermark` `HumanEval._stop_at_stop_token`). HumanEval stops:
+
+`\nclass` · `\ndef` · `\n#` · `\n@` · `\nprint` · `\nif` · newline+` ``` ` ·
+`<file_sep>` plus extras `\nfrom ` · `\nimport ` · `\npytest.`
+
+The leading newline matters: **column-0** continuations after a newline,
+not keywords inside the body.
+
+| In the generated body | Stop fires? |
+|---|---|
+| `    if x:` / `    # note` / `    def inner():` | No (indented) |
+| a new line `def other():` at column 0 | Yes (`\ndef`) |
+| a new line `# helper` or `if __name__` at column 0 | Yes |
+
+**Nested helpers are allowed** (`    def helper():` inside the body).
+Several official solutions do this (e.g. HumanEval/6, /11, /39). A
+*top-level* extra `def` is treated as over-generation and dropped — the
+same convention as OpenAI HumanEval / `code-watermark`. After the stop
+cut, HumanEval also drops the next column-0 line once an indented body
+has started (`truncate_at_dedent`). MBPP uses a different list
+(`\nclass`, `\nassert`, `\n"""`, `\nprint`, `\nif`, `\n<|/`) and a regex
+split. DS-1000 is left unchanged.
+
+The shared cache stores **prompt-stripped, stop-truncated completions**.
+RQ1 and RQ2 then concatenate differently:
+
+| Stage | What is used |
+|---|---|
+| **Detect (RQ2)** | completion only (MarkLLM `WatermarkedTextDetectionPipeline`; do not score the unwatermarked prompt) |
+| **Pass@k (RQ1)** | `prompt + completion + test + check(entry_point)` — same executable unit as `code-watermark` `postprocess_generation` + HF `code_eval` |
+
+`run_quality.py` rebuilds the full program with
+`full_program_from_completion` before `code_eval`. Detection never
+re-prepends the prompt.
+
 You do **not** need to run `run_generate.py` first. Both
 `run_quality.py` and `run_detectability.py` call `generate_or_load`:
 on a cache miss (or with `--force_regenerate`) they generate WM/unWM
@@ -104,7 +165,7 @@ python -m experiments.run_quality \
 ```
 
 **Detectability** (generate-on-miss / reuse the same cache; scores
-prompt-stripped completions only, matching MarkLLM’s detection pipeline):
+prompt-stripped, stop-truncated completions only — not `prompt + body`):
 
 ```bash
 # Generates and saves outputs/generations/... if missing, then detects
@@ -169,14 +230,31 @@ lower p-values count as the positive class — without converting scores
 to `-log(p_value)`. Override with `--reverse true` / `--reverse false`
 if needed. The JSON field `lower_score_is_watermarked` records the choice.
 
-`--rule` selects the dynamic threshold rule (`best` or `target_fpr`);
-with `target_fpr`, set the operating false-positive rate via `--target_fpr`
-(default `0.01`):
+`--threshold_mode` chooses how TPR/FPR are computed:
+
+- `dynamic` (default): sklearn ROC (`get_roc_auc` / `get_tpr`, same
+  convention as `code-watermark` `src/utils.py`). `--rule best` maximizes
+  in-sample F1; `--rule target_fpr` reports TPR at FPR ≤ `--target_fpr`
+  (default `0.01`).
+- `fixed`: `FundamentalSuccessRateCalculator` at `--fixed_threshold`, or
+  the algorithm config cut (SynthID `threshold`, KGW/SWEET `z_threshold`,
+  Unbiased/EXPEdit/ITSEdit `p_threshold`).
+
+Short SynthID texts (token length `<= ngram_len`, default 5) are **not**
+scored as 0.5. Native and GoF detectors return `invalid=True` /
+`score=None`; RQ2 skips those pairs and records `n_considered`,
+`n_scored`, `n_skipped` (split by WM / unWM) in the JSON. HumanEval stop
+truncation often leaves ~30–40 tokens, so a non-trivial fraction can be
+skipped — that is expected, not a crash.
 
 ```bash
 python -m experiments.run_detectability \
   --algorithm KGW --dataset humaneval --attack none \
   --n_samples 20 --reuse_generations --rule target_fpr --target_fpr 0.05
+
+python -m experiments.run_detectability \
+  --algorithm SynthID --dataset humaneval --attack none \
+  --n_samples 20 --reuse_generations --threshold_mode fixed
 
 python -m experiments.run_detectability \
   --algorithm Unbiased --dataset humaneval --attack none \
@@ -247,19 +325,51 @@ Outputs: `outputs/generations/`, `outputs/quality/`, `outputs/detectability/{cle
 ```bash
 python -m unittest \
   test.test_pass_at_k test.test_dataset_contracts \
-  test.test_synthid_sum_probs test.test_detectability_metrics -v
+  test.test_code_completion test.test_synthid_sum_probs \
+  test.test_detectability_metrics -v
 ```
 
 ## Layout
 
 - `watermark/` — seven algorithms + `AutoWatermark` / `AutoConfig`
 - `detection/gof/` — GoF `detect_utils`, Irwin–Hall PIT, `GoFDetector` adapter
-- `evaluation/` — datasets, pipelines, `pass_at_k`, editors/analyzers
+- `evaluation/` — datasets, pipelines, `pass_at_k`, `code_completion`, editors/analyzers
 - `experiments/` — `generation_cache.py`, `run_generate.py`, RQ runners
+- `scripts/` — offline cache postprocess (`postprocess_generations_cache`)
 - `visualize/`, `font/` — MarkLLM visualization assets
 - `config/` — per-algorithm JSON configs
 - `dataset/` — HumanEval + placeholders for other benchmarks
 
+## Changes since `648a1d9` (Update json naming in detectability.clean path)
+
+Stop-truncated shared cache, ROC-style TPR@FPR, fixed-threshold mode, and
+skip-not-score for short SynthID completions. Do **not** commit
+`outputs/`, downloaded MBPP JSONL, or rebuilt Cython `levenshtein.c`.
+
+### Added
+
+| File | Role |
+|---|---|
+| `evaluation/tools/code_completion.py` | HumanEval/MBPP stop lists, `stop_at_stop_token` / `first_block`, `truncate_at_dedent`, HF `EndOfFunctionCriteria`, `watermark_code_stopping` |
+| `scripts/postprocess_generations_cache.py` | Offline stop-truncate an existing `outputs/generations/` JSON (avoid regenerating) |
+| `scripts/__init__.py` | Package marker so `python -m scripts.postprocess_generations_cache` works |
+| `test/test_code_completion.py` | Stop-cut / nested-`if` / column-0 helper tests |
+
+### Edited
+
+| File | What changed |
+|---|---|
+| `experiments/generation_cache.py` | `StoppingCriteria` during generate; store TruncateTask **+** stop-truncated completions; record `stop_words` in cache meta |
+| `experiments/run_detectability.py` | `--threshold_mode {dynamic,fixed}`; sklearn ROC `get_tpr` for `target_fpr`; skip `invalid` / `score=None`; JSON skip counts |
+| `experiments/run_detectability_ckpt.py` | Same detect / skip / threshold logic as the non-ckpt runner |
+| `experiments/run_quality.py` | Stop-truncate (idempotent) instead of `CodeGenerationTextEditor`; still `prompt + completion` for `code_eval` |
+| `evaluation/tools/success_rate_calculator.py` | `get_roc_auc` / `get_tpr` / `find_code_start`; `FundamentalSuccessRateCalculator` score+threshold cuts; dynamic `target_fpr` uses ROC TPR |
+| `watermark/synthid/synthid.py` | Length `<= ngram_len` → `invalid` / `score=None` (not 0.5); bfloat16 `.float()` before numpy; empty pivots for GoF |
+| `detection/gof/adapter.py`, `detection/gof/wrapper.py` | Skip / `invalid` for empty or short SynthID pivots |
+| `evaluation/dataset.py` | MBPP few-shot: read problem text from `text` **or** HF `prompt` |
+| `test/test_detectability_metrics.py`, `test/test_dataset_contracts.py` | ROC TPR@FPR, skip counts, MBPP prompt-field contract |
+| `README.md` | This section, Pass@k vs detect, stop-word semantics, `--threshold_mode` |
+
 ## Status
 
-Pass@k + shared generations are wired for HumanEval/MBPP. `run_detectability` / `run_quality` generate-on-miss into `outputs/generations/`. P-value detectors use `resolve_reverse` (not `-log(p)`). DS-1000 harness, HumanEvalPack OctoPack, and EXPEdit/ITSEdit GoF pivots are follow-ups.
+Pass@k + shared generations are wired for HumanEval/MBPP. `run_detectability` / `run_quality` generate-on-miss into `outputs/generations/`. P-value detectors use `resolve_reverse` (not `-log(p)`). Short SynthID gens are skipped, not scored 0.5. DS-1000 harness, HumanEvalPack OctoPack, and EXPEdit/ITSEdit GoF pivots are follow-ups.

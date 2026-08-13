@@ -1,4 +1,4 @@
-# Copyright 2024 THU-BPM MarkLLM.
+# Copyright 2024 THU-BPM MarkLLM / evaluate-code-watermark.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -19,33 +19,108 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+from sklearn import metrics as sk_metrics
 
 from exceptions.exceptions import TypeMismatchException, ConfigurationError
 
 
-def auroc(wm_scores: List[float], unwm_scores: List[float]) -> float:
-    """Mann–Whitney AUROC; higher score = more likely watermarked.
+def find_code_start(tokenized_prefix, tokenized_code, n: int = 10) -> int:
+    """Locate where generated code begins inside a longer tokenized prefix.
 
-    Returns 0.5 when all scores are tied or either class is empty.
+    Adapted from code-watermark ``src/utils.py``. Returns the start index in
+    ``tokenized_prefix``, or ``-1`` if no match of the first ``n`` code tokens.
     """
+    prefix_tokens = (
+        tokenized_prefix.tolist()
+        if hasattr(tokenized_prefix, "tolist")
+        else list(tokenized_prefix)
+    )
+    code_tokens = (
+        tokenized_code.tolist()
+        if hasattr(tokenized_code, "tolist")
+        else list(tokenized_code)
+    )
+    if len(code_tokens) < n or len(prefix_tokens) < n:
+        return -1
+    for i in range(len(prefix_tokens) - n + 1):
+        if prefix_tokens[i : i + n] == code_tokens[:n]:
+            return i
+    return -1
+
+
+def get_roc_auc(
+    human_z: Sequence[float], machine_z: Sequence[float]
+) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    """ROC-AUC with human (unWM) as negative and machine (WM) as positive.
+
+    Adapted from code-watermark ``src/utils.py``. Higher scores = positive.
+    Lengths need not match (unlike the original assert).
+    """
+    baseline_z_scores = np.asarray(human_z, dtype=float)
+    watermark_z_scores = np.asarray(machine_z, dtype=float)
+    all_scores = np.concatenate([baseline_z_scores, watermark_z_scores])
+    all_labels = np.concatenate(
+        [
+            np.zeros_like(baseline_z_scores),
+            np.ones_like(watermark_z_scores),
+        ]
+    )
+    fpr, tpr, thresholds = sk_metrics.roc_curve(all_labels, all_scores, pos_label=1)
+    roc_auc = float(sk_metrics.auc(fpr, tpr))
+    return roc_auc, fpr, tpr, thresholds
+
+
+def get_tpr(fpr: Sequence[float], tpr: Sequence[float], error_rate: float) -> float:
+    """TPR at the largest ROC point with FPR ≤ ``error_rate``.
+
+    Adapted from code-watermark ``src/utils.py``.
+    """
+    assert len(fpr) == len(tpr)
+    value: Optional[float] = None
+    for f, t in zip(fpr, tpr):
+        if f <= error_rate:
+            value = float(t)
+        else:
+            if value is None:
+                return 0.0
+            return value
+    if value is None:
+        return 0.0
+    return value
+
+
+def _threshold_at_target_fpr(
+    fpr: np.ndarray, thresholds: np.ndarray, target_fpr: float
+) -> float:
+    """Score threshold (higher-is-positive) for the last ROC point with FPR ≤ target.
+
+    ``sklearn.roc_curve``: ``thresholds[i]`` corresponds to ``(fpr[i+1], tpr[i+1])``.
+    """
+    idx: Optional[int] = None
+    for i, f in enumerate(fpr):
+        if f <= target_fpr:
+            idx = i
+        else:
+            break
+    if idx is None:
+        # No point with FPR ≤ target: reject everything (above max score).
+        return float("inf")
+    if idx == 0:
+        # Only the (0,0)-style start point: no sample scored positive yet.
+        return float(thresholds[0]) if len(thresholds) else float("inf")
+    thr_i = min(idx - 1, len(thresholds) - 1)
+    return float(thresholds[thr_i])
+
+
+def auroc(wm_scores: List[float], unwm_scores: List[float]) -> float:
+    """AUROC; higher score = more likely watermarked."""
     if not wm_scores or not unwm_scores:
         return 0.5
-    n_pos = len(wm_scores)
-    n_neg = len(unwm_scores)
-    # Pairwise: fraction of (wm, unwm) with wm > unwm, plus 0.5 for ties
-    gt = 0.0
-    eq = 0.0
-    for s_pos in wm_scores:
-        for s_neg in unwm_scores:
-            if s_pos > s_neg:
-                gt += 1.0
-            elif s_pos == s_neg:
-                eq += 1.0
-    total = float(n_pos * n_neg)
-    if total == 0:
-        return 0.5
-    return (gt + 0.5 * eq) / total
+    roc, _, _, _ = get_roc_auc(unwm_scores, wm_scores)
+    return roc
 
 
 def compute_rq2_metrics(
@@ -57,24 +132,27 @@ def compute_rq2_metrics(
     target_fpr: float = 0.01,
     fixed_threshold: Optional[float] = None,
     fixed_threshold_source: str = "config",
+    reverse: bool = False,
 ) -> Dict[str, Any]:
-    """Bundle primary RQ2 metrics (higher-is-WM scores assumed).
+    """Bundle primary RQ2 metrics.
 
-    - ``at_target_fpr``: TPR at empirical FPR ≤ target_fpr (primary dynamic cut)
+    - ``at_target_fpr``: TPR at empirical FPR ≤ target_fpr (ROC / code-watermark)
     - ``at_fixed_threshold``: native config decision (bools) or score cut
     - ``at_best_f1``: in-sample F1-maximizing oracle (reference only)
     - ``auroc``: threshold-free ranking quality
     """
     labels = ["TPR", "F1", "FPR", "ACC"]
     target_calc = DynamicThresholdSuccessRateCalculator(
-        labels=labels, rule="target_fpr", target_fpr=target_fpr
+        labels=labels, rule="target_fpr", target_fpr=target_fpr, reverse=reverse
     )
-    best_calc = DynamicThresholdSuccessRateCalculator(labels=labels, rule="best")
+    best_calc = DynamicThresholdSuccessRateCalculator(
+        labels=labels, rule="best", reverse=reverse
+    )
     at_target = target_calc.calculate(wm_scores, unwm_scores)
     at_best = best_calc.calculate(wm_scores, unwm_scores)
     at_best["note"] = "in-sample oracle; not primary"
 
-    fund = FundamentalSuccessRateCalculator(labels=labels)
+    fund = FundamentalSuccessRateCalculator(labels=labels, reverse=False)
     at_fixed = fund.calculate(wm_decisions, unwm_decisions)
     at_fixed_block: Dict[str, Any] = {
         "threshold_source": fixed_threshold_source,
@@ -83,9 +161,14 @@ def compute_rq2_metrics(
     if fixed_threshold is not None:
         at_fixed_block["threshold"] = float(fixed_threshold)
 
+    wm_for_auc = [-s for s in wm_scores] if reverse else wm_scores
+    un_for_auc = [-s for s in unwm_scores] if reverse else unwm_scores
+
     return {
-        "score_polarity": "higher_is_watermarked",
-        "auroc": auroc(wm_scores, unwm_scores),
+        "score_polarity": (
+            "lower_is_watermarked" if reverse else "higher_is_watermarked"
+        ),
+        "auroc": auroc(wm_for_auc, un_for_auc),
         "at_target_fpr": {
             "target_fpr": float(target_fpr),
             **at_target,
@@ -140,29 +223,47 @@ class FundamentalSuccessRateCalculator(BaseSuccessRateCalculator):
     """
         Calculator for fundamental success rates of watermark detection.
 
-        This class specifically handles the calculation of success rates for scenarios involving
-        watermark detection after fixed thresholding. It provides metrics based on comparisons
-        between expected watermarked results and actual detection outputs.
-
-        Use this class when you need to evaluate the effectiveness of watermark detection algorithms
-        under fixed thresholding conditions.
+        Handles fixed boolean decisions and score+threshold cuts (with optional
+        ``reverse`` polarity: lower scores are positive / watermarked).
     """
 
-    def __init__(self, labels: List[str] = ['TPR', 'TNR', 'FPR', 'FNR', 'P', 'R', 'F1', 'ACC']) -> None:
+    def __init__(
+        self,
+        labels: List[str] = ['TPR', 'TNR', 'FPR', 'FNR', 'P', 'R', 'F1', 'ACC'],
+        reverse: bool = False,
+    ) -> None:
         """
             Initialize the fundamental success rate calculator.
 
             Parameters:
                 labels (List[str]): The list of metric labels to include in the output.
+                reverse (bool): If True, scores ≤ threshold count as positive
+                    (watermarked). If False, scores ≥ threshold are positive.
         """
         super().__init__(labels)
-    
-    def _compute_metrics(self, inputs: List[DetectionResult]) -> Dict[str, float]:
-        """Compute metrics based on the provided inputs."""
-        TP = sum(1 for d in inputs if d.detect_result and d.gold_label)
-        TN = sum(1 for d in inputs if not d.detect_result and not d.gold_label)
-        FP = sum(1 for d in inputs if d.detect_result and not d.gold_label)
-        FN = sum(1 for d in inputs if not d.detect_result and d.gold_label)
+        self.reverse = reverse
+
+    def _compute_metrics(
+        self,
+        inputs: List[DetectionResult],
+        threshold: Optional[float] = None,
+    ) -> Dict[str, float]:
+        """Compute TPR/FPR/… from boolean decisions or score+threshold cuts."""
+        if threshold is None:
+            TP = sum(1 for d in inputs if d.detect_result and d.gold_label)
+            TN = sum(1 for d in inputs if not d.detect_result and not d.gold_label)
+            FP = sum(1 for d in inputs if d.detect_result and not d.gold_label)
+            FN = sum(1 for d in inputs if not d.detect_result and d.gold_label)
+        elif not self.reverse:
+            TP = sum(1 for x in inputs if x.detect_result >= threshold and x.gold_label)
+            FP = sum(1 for x in inputs if x.detect_result >= threshold and not x.gold_label)
+            TN = sum(1 for x in inputs if x.detect_result < threshold and not x.gold_label)
+            FN = sum(1 for x in inputs if x.detect_result < threshold and x.gold_label)
+        else:
+            TP = sum(1 for x in inputs if x.detect_result <= threshold and x.gold_label)
+            FP = sum(1 for x in inputs if x.detect_result <= threshold and not x.gold_label)
+            TN = sum(1 for x in inputs if x.detect_result > threshold and not x.gold_label)
+            FN = sum(1 for x in inputs if x.detect_result > threshold and x.gold_label)
 
         TPR = TP / (TP + FN) if TP + FN else 0.0
         FPR = FP / (FP + TN) if FP + TN else 0.0
@@ -178,26 +279,39 @@ class FundamentalSuccessRateCalculator(BaseSuccessRateCalculator):
             'P': P, 'R': R, 'F1': F1, 'ACC': ACC
         }
 
-    def calculate(self, watermarked_result: List[bool], non_watermarked_result: List[bool]) -> Dict[str, float]:
-        """calculate success rates of watermark detection based on provided results."""
-        self._check_instance(watermarked_result, bool)
-        self._check_instance(non_watermarked_result, bool)
+    def calculate(
+        self,
+        watermarked_result: List[Union[bool, float]],
+        non_watermarked_result: List[Union[bool, float]],
+        threshold: Optional[float] = None,
+    ) -> Dict[str, float]:
+        """Calculate success rates.
 
-        inputs = [DetectionResult(True, x) for x in watermarked_result] + [DetectionResult(False, x) for x in non_watermarked_result]
-        metrics = self._compute_metrics(inputs)
+        - ``threshold is None``: expect booleans (fixed detector decisions).
+        - ``threshold`` set: expect floats and apply the cut (respects ``reverse``).
+        """
+        if threshold is None:
+            self._check_instance(watermarked_result, bool)
+            self._check_instance(non_watermarked_result, bool)
+        else:
+            self._check_instance(watermarked_result + non_watermarked_result, float)
+
+        inputs = (
+            [DetectionResult(True, x) for x in watermarked_result]
+            + [DetectionResult(False, x) for x in non_watermarked_result]
+        )
+        metrics = self._compute_metrics(inputs, threshold=threshold)
         return self._filter_metrics(metrics)
 
 
 class DynamicThresholdSuccessRateCalculator(BaseSuccessRateCalculator):
     """
-        Calculator for success rates of watermark detection with dynamic thresholding.
+        Dynamic thresholding for watermark detection metrics.
 
-        This class calculates success rates for watermark detection scenarios where the detection
-        thresholds can dynamically change based on varying conditions. It supports evaluating the
-        effectiveness of watermark detection algorithms that adapt to different signal or noise conditions.
-
-        Use this class to evaluate detection systems where the threshold for detecting a watermark
-        is not fixed and can vary.
+        ``rule='target_fpr'`` uses sklearn ROC + code-watermark ``get_tpr``
+        (TPR at FPR ≤ target). ``rule='best'`` maximizes in-sample F1.
+        Score/threshold TPR–FPR accounting (including ``reverse``) is delegated
+        to :class:`FundamentalSuccessRateCalculator`.
     """
 
     def __init__(self, 
@@ -220,6 +334,7 @@ class DynamicThresholdSuccessRateCalculator(BaseSuccessRateCalculator):
         self.rule = rule
         self.target_fpr = target_fpr
         self.reverse = reverse
+        self._fund = FundamentalSuccessRateCalculator(labels=labels, reverse=reverse)
         
         # Validate rule configuration
         if self.rule not in ['best', 'target_fpr']:
@@ -231,6 +346,10 @@ class DynamicThresholdSuccessRateCalculator(BaseSuccessRateCalculator):
                 raise ConfigurationError("target_fpr must be set when rule is 'target_fpr'.")
             if not isinstance(self.target_fpr, (float, int)) or not (0 <= self.target_fpr <= 1):
                 raise ConfigurationError("target_fpr must be a float or int within the range [0, 1].")
+
+    def _compute_metrics(self, inputs: List[DetectionResult], threshold: float) -> Dict[str, float]:
+        """Delegate score+threshold metrics (incl. reverse) to Fundamental."""
+        return self._fund._compute_metrics(inputs, threshold=threshold)
 
     def _find_best_threshold(self, inputs: List[DetectionResult]) -> float:
         """Find the best threshold that maximizes F1 (in-sample oracle)."""
@@ -244,69 +363,74 @@ class DynamicThresholdSuccessRateCalculator(BaseSuccessRateCalculator):
                 best_metrics = metrics
         return best_threshold
 
-    def _find_threshold_by_fpr(self, inputs: List[DetectionResult]) -> float:
-        """Find the lowest threshold (higher-is-WM) with empirical FPR ≤ target.
+    def _scores_for_roc(
+        self, wm: List[float], unwm: List[float]
+    ) -> Tuple[List[float], List[float]]:
+        """Map to higher-is-positive scores for sklearn ROC."""
+        if not self.reverse:
+            return list(wm), list(unwm)
+        return [-s for s in wm], [-s for s in unwm]
 
-        ``inputs`` must already be sorted ascending by score when reverse=False.
-        If no midpoint meets the target, return just above the max score (FPR=0).
-        """
-        threshold = 0.0
-        achieved = False
-        for i in range(len(inputs) - 1):
-            threshold = (inputs[i].detect_result + inputs[i + 1].detect_result) / 2
-            metrics = self._compute_metrics(inputs, threshold)
-            if metrics['FPR'] <= self.target_fpr:
-                achieved = True
-                break
-        if not achieved and inputs:
-            # Strictly above every score → no positives → FPR = 0
-            extreme = inputs[-1].detect_result if not self.reverse else inputs[-1].detect_result
-            threshold = float(extreme) + (1e-12 if not self.reverse else -1e-12)
-        return threshold
+    def _find_threshold_by_fpr(self, wm: List[float], unwm: List[float]) -> float:
+        """Threshold from ROC at FPR ≤ ``target_fpr`` (code-watermark ``get_tpr``)."""
+        wm_roc, un_roc = self._scores_for_roc(wm, unwm)
+        _auc, fpr, tpr, thresholds = get_roc_auc(un_roc, wm_roc)
+        thr_pos = _threshold_at_target_fpr(fpr, thresholds, float(self.target_fpr))
+        # Convert back to original score space when reverse.
+        if self.reverse:
+            if thr_pos == float("inf"):
+                return float("-inf")
+            return -float(thr_pos)
+        return float(thr_pos)
 
     def _find_threshold(self, inputs: List[DetectionResult]) -> float:
-        """Find the threshold based on the specified rule."""
+        """Find the threshold based on the specified rule (``best`` only)."""
         sorted_inputs = sorted(inputs, key=lambda x: x.detect_result, reverse=self.reverse)
-
-        if self.rule == 'best':
-            return self._find_best_threshold(sorted_inputs)
-        return self._find_threshold_by_fpr(sorted_inputs)
-
-    def _compute_metrics(self, inputs: List[DetectionResult], threshold: float) -> Dict[str, float]:
-        """Compute metrics based on the provided inputs and threshold."""
-        if not self.reverse:
-            TP = sum(1 for x in inputs if x.detect_result >= threshold and x.gold_label)
-            FP = sum(1 for x in inputs if x.detect_result >= threshold and not x.gold_label)
-            TN = sum(1 for x in inputs if x.detect_result < threshold and not x.gold_label)
-            FN = sum(1 for x in inputs if x.detect_result < threshold and x.gold_label)
-        else:
-            TP = sum(1 for x in inputs if x.detect_result <= threshold and x.gold_label)
-            FP = sum(1 for x in inputs if x.detect_result <= threshold and not x.gold_label)
-            TN = sum(1 for x in inputs if x.detect_result > threshold and not x.gold_label)
-            FN = sum(1 for x in inputs if x.detect_result > threshold and x.gold_label)
-
-        metrics = {
-            'TPR': TP / (TP + FN) if TP + FN else 0,
-            'FPR': FP / (FP + TN) if FP + TN else 0,
-            'TNR': TN / (TN + FP) if TN + FP else 0,
-            'FNR': FN / (FN + TP) if FN + TP else 0,
-            'P': TP / (TP + FP) if TP + FP else 0,
-            'R': TP / (TP + FN) if TP + FN else 0,
-            'F1': 2 * TP / (2 * TP + FP + FN) if 2 * TP + FP + FN else 0,
-            'ACC': (TP + TN) / (len(inputs)) if inputs else 0
-        }
-        return metrics
+        return self._find_best_threshold(sorted_inputs)
 
     def calculate(self, watermarked_result: List[float], non_watermarked_result: List[float]) -> Dict[str, float]:
         """Calculate success rates based on provided results.
 
         Always includes ``threshold`` (the chosen cut) in the returned dict.
+        For ``target_fpr``, also includes ``roc_auc`` (sklearn).
         """
         self._check_instance(watermarked_result + non_watermarked_result, float)
 
-        inputs = [DetectionResult(True, x) for x in watermarked_result] + [DetectionResult(False, x) for x in non_watermarked_result]
-        threshold = self._find_threshold(inputs)
-        metrics = self._compute_metrics(inputs, threshold)
+        inputs = (
+            [DetectionResult(True, x) for x in watermarked_result]
+            + [DetectionResult(False, x) for x in non_watermarked_result]
+        )
+
+        extra: Dict[str, float] = {}
+        if self.rule == "target_fpr":
+            wm_roc, un_roc = self._scores_for_roc(
+                watermarked_result, non_watermarked_result
+            )
+            roc_auc, fpr, tpr, thresholds = get_roc_auc(un_roc, wm_roc)
+            tpr_at = get_tpr(fpr, tpr, float(self.target_fpr))
+            threshold = self._find_threshold_by_fpr(
+                watermarked_result, non_watermarked_result
+            )
+            metrics = self._compute_metrics(inputs, threshold)
+            # Prefer ROC TPR (code-watermark); keep FPR/ACC/F1 from the cut.
+            metrics = dict(metrics)
+            metrics["TPR"] = float(tpr_at)
+            # Empirical FPR at the chosen cut should already be ≤ target; clamp report
+            # to the ROC operating-point FPR for consistency with get_tpr.
+            idx = None
+            for i, f in enumerate(fpr):
+                if f <= float(self.target_fpr):
+                    idx = i
+                else:
+                    break
+            if idx is not None:
+                metrics["FPR"] = float(fpr[idx])
+            extra["roc_auc"] = float(roc_auc)
+        else:
+            threshold = self._find_threshold(inputs)
+            metrics = self._compute_metrics(inputs, threshold)
+
         out = self._filter_metrics(metrics)
         out["threshold"] = float(threshold)
+        out.update(extra)
         return out

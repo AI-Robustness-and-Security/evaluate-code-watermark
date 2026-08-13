@@ -9,8 +9,12 @@ import unittest
 
 from evaluation.tools.success_rate_calculator import (
     DynamicThresholdSuccessRateCalculator,
+    FundamentalSuccessRateCalculator,
     auroc,
     compute_rq2_metrics,
+    find_code_start,
+    get_roc_auc,
+    get_tpr,
 )
 
 
@@ -26,26 +30,55 @@ class TestAUROC(unittest.TestCase):
         self.assertLess(auroc([0.0, 1.0], [4.0, 5.0]), 0.2)
 
 
-class TestDynamicThreshold(unittest.TestCase):
-    def test_target_fpr_perfect(self):
+class TestCodeWatermarkROC(unittest.TestCase):
+    """Match code-watermark get_roc_auc / get_tpr semantics."""
+
+    def test_get_tpr_at_fpr(self):
+        human = [0.0, 0.1, 0.2, 0.3]
+        machine = [2.0, 3.0, 4.0, 5.0]
+        auc, fpr, tpr, _ = get_roc_auc(human, machine)
+        self.assertEqual(auc, 1.0)
+        self.assertEqual(get_tpr(fpr, tpr, 0.0), 1.0)
+        self.assertEqual(get_tpr(fpr, tpr, 0.01), 1.0)
+
+    def test_dynamic_target_fpr_uses_roc_tpr(self):
         calc = DynamicThresholdSuccessRateCalculator(
             labels=["TPR", "FPR", "F1", "ACC"],
             rule="target_fpr",
             target_fpr=0.01,
         )
         out = calc.calculate([2.0, 3.0, 4.0, 5.0], [0.0, 0.1, 0.2, 0.3])
-        self.assertIn("threshold", out)
+        self.assertIn("roc_auc", out)
+        self.assertEqual(out["roc_auc"], 1.0)
         self.assertLessEqual(out["FPR"], 0.01 + 1e-9)
         self.assertEqual(out["TPR"], 1.0)
 
-    def test_best_f1_not_primary_semantics(self):
+    def test_reverse_pvalue_style(self):
+        # Lower p = watermarked → reverse=True
         calc = DynamicThresholdSuccessRateCalculator(
-            labels=["TPR", "FPR", "F1"],
-            rule="best",
+            labels=["TPR", "FPR"],
+            rule="target_fpr",
+            target_fpr=0.01,
+            reverse=True,
         )
-        out = calc.calculate([1.0, 2.0, 3.0], [0.0, 0.5, 2.5])
-        self.assertGreaterEqual(out["F1"], 0.0)
-        self.assertIn("threshold", out)
+        out = calc.calculate([1e-6, 1e-5, 1e-4], [0.4, 0.5, 0.6])
+        self.assertEqual(out["roc_auc"], 1.0)
+        self.assertEqual(out["TPR"], 1.0)
+        self.assertLessEqual(out["FPR"], 0.01 + 1e-9)
+
+    def test_fundamental_reverse_threshold(self):
+        fund = FundamentalSuccessRateCalculator(
+            labels=["TPR", "FPR"], reverse=True
+        )
+        out = fund.calculate([0.01, 0.02], [0.5, 0.6], threshold=0.1)
+        self.assertEqual(out["TPR"], 1.0)
+        self.assertEqual(out["FPR"], 0.0)
+
+    def test_find_code_start(self):
+        prefix = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        code = [5, 6, 7, 8, 9, 10, 11, 12, 99]
+        self.assertEqual(find_code_start(prefix, code, n=5), 4)
+        self.assertEqual(find_code_start(prefix, [99] * 10, n=5), -1)
 
 
 class TestPValueShapedScores(unittest.TestCase):
@@ -112,6 +145,44 @@ class TestRQ2Bundle(unittest.TestCase):
         self.assertIn("at_best_f1", m)
         self.assertEqual(m["at_fixed_threshold"]["threshold_source"], "z_threshold")
         self.assertIn("note", m["at_best_f1"])
+
+
+class TestThresholdMode(unittest.TestCase):
+    def test_fixed_uses_fundamental_cut(self):
+        from argparse import Namespace
+        from experiments.run_detectability import compute_detectability_metrics
+
+        args = Namespace(
+            threshold_mode="fixed",
+            fixed_threshold=0.52,
+            rule="best",
+            target_fpr=0.01,
+        )
+        wm = [0.6, 0.55, 0.4]
+        un = [0.3, 0.4, 0.51]
+        m = compute_detectability_metrics(args, wm, un, watermark=None, reverse=False)
+        self.assertEqual(m["threshold_mode"], "fixed")
+        self.assertEqual(m["threshold"], 0.52)
+        self.assertEqual(m["threshold_source"], "cli")
+        self.assertAlmostEqual(m["TPR"], 2 / 3)
+        self.assertAlmostEqual(m["FPR"], 0.0)
+
+    def test_dynamic_keeps_rule(self):
+        from argparse import Namespace
+        from experiments.run_detectability import compute_detectability_metrics
+
+        args = Namespace(
+            threshold_mode="dynamic",
+            fixed_threshold=None,
+            rule="best",
+            target_fpr=0.01,
+        )
+        m = compute_detectability_metrics(
+            args, [2.0, 3.0], [0.0, 0.1], watermark=None, reverse=False
+        )
+        self.assertEqual(m["threshold_mode"], "dynamic")
+        self.assertEqual(m["rule"], "best")
+        self.assertIn("threshold", m)
 
 
 if __name__ == "__main__":

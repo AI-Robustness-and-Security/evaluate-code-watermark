@@ -1,0 +1,197 @@
+# Copyright 2024–2025 evaluate-code-watermark.
+#
+# Code-benchmark stop strings and postprocess, aligned with code-watermark
+# (lm_eval/tasks/humaneval.py, mbpp.py + EndOfFunctionCriteria).
+
+from __future__ import annotations
+
+import re
+from contextlib import contextmanager
+from typing import Iterable, List, Optional, Sequence
+
+from transformers import StoppingCriteria, StoppingCriteriaList
+
+# Exact lists from code-watermark lm_eval/tasks/{humaneval,mbpp}.py
+HUMANEVAL_STOP_WORDS = [
+    "\nclass",
+    "\ndef",
+    "\n#",
+    "\n@",
+    "\nprint",
+    "\nif",
+    "\n```",
+    "<file_sep>",
+]
+
+# Extra top-level continuations StarCoder often emits after a body (not in
+# code-watermark, but safe for HumanEval where the completion is indented).
+HUMANEVAL_STOP_WORDS_EXTRA = [
+    "\nfrom ",
+    "\nimport ",
+    "\npytest.",
+]
+
+MBPP_STOP_WORDS = [
+    "\nclass",
+    "\nassert",
+    '\n"""',
+    "\nprint",
+    "\nif",
+    "\n<|/",
+]
+
+_DATASET_STOP_WORDS = {
+    "humaneval": HUMANEVAL_STOP_WORDS + HUMANEVAL_STOP_WORDS_EXTRA,
+    "mbpp": MBPP_STOP_WORDS,
+}
+
+
+def normalize_dataset_name(dataset_name: str) -> str:
+    key = dataset_name.lower().replace("-", "").replace("_", "")
+    if key in ("humaneval",):
+        return "humaneval"
+    if key in ("mbpp",):
+        return "mbpp"
+    return key
+
+
+def stop_words_for(dataset_name: str) -> List[str]:
+    """Return stop strings for the dataset, or [] if unknown."""
+    return list(_DATASET_STOP_WORDS.get(normalize_dataset_name(dataset_name), []))
+
+
+def stop_at_stop_token(completion: str, stop_words: Sequence[str]) -> str:
+    """Keep the prefix of ``completion`` before the first stop string.
+
+    Same algorithm as code-watermark ``HumanEval._stop_at_stop_token``.
+    """
+    min_stop = len(completion)
+    for stop in stop_words:
+        idx = completion.find(stop)
+        if idx != -1 and idx < min_stop:
+            min_stop = idx
+    return completion[:min_stop]
+
+
+def first_block(completion: str, stop_words: Sequence[str]) -> str:
+    """Keep text before the first stop regex alternative (MBPP-style).
+
+    Same idea as code-watermark ``MBPP.first_block``.
+    """
+    if not stop_words:
+        return completion.rstrip()
+    pattern = "|".join(re.escape(s) for s in stop_words)
+    return re.split(pattern, completion)[0].rstrip()
+
+
+def truncate_at_dedent(completion: str) -> str:
+    """HumanEval-only: cut before the next column-0 line after an indented body.
+
+    Completions are function *bodies* (indented). Anything that later starts at
+    column 0 (``from …``, ``def …`` missed by stops, etc.) is over-generation.
+    Does not apply to MBPP, where solutions often begin with ``def`` at column 0.
+    """
+    lines = completion.splitlines(keepends=True)
+    seen_indent = False
+    out: List[str] = []
+    for line in lines:
+        if not line.strip():
+            out.append(line)
+            continue
+        if line[0] in " \t":
+            seen_indent = True
+            out.append(line)
+            continue
+        # Non-empty, column 0.
+        if seen_indent:
+            break
+        out.append(line)
+    return "".join(out)
+
+
+def postprocess_completion(completion: str, dataset_name: str) -> str:
+    """
+    Truncate a prompt-stripped completion at dataset stop words.
+
+    HumanEval (code-watermark): ``_stop_at_stop_token``, then drop column-0
+    tail after an indented body.
+    MBPP (code-watermark): ``first_block`` via stop-word regex split.
+    Other datasets: return completion unchanged.
+    """
+    name = normalize_dataset_name(dataset_name)
+    stops = stop_words_for(name)
+    if not completion:
+        return completion
+    if name == "mbpp":
+        return first_block(completion, stops) if stops else completion.rstrip()
+    if name == "humaneval":
+        text = stop_at_stop_token(completion, stops) if stops else completion
+        return truncate_at_dedent(text)
+    return completion
+
+
+class EndOfFunctionCriteria(StoppingCriteria):
+    """Stop when every sequence in the batch contains a stop string after the prompt."""
+
+    def __init__(self, start_length: int, eof_strings: Iterable[str], tokenizer) -> None:
+        self.start_length = start_length
+        self.eof_strings = list(eof_strings)
+        self.tokenizer = tokenizer
+
+    def __call__(self, input_ids, scores, **kwargs) -> bool:
+        decoded = self.tokenizer.batch_decode(input_ids[:, self.start_length :])
+        return all(
+            any(stop in text for stop in self.eof_strings) for text in decoded
+        )
+
+
+def build_stopping_criteria(
+    tokenizer,
+    prompt: str,
+    dataset_name: str,
+    *,
+    add_special_tokens: bool = True,
+) -> Optional[StoppingCriteriaList]:
+    """Build HF stopping criteria for ``prompt`` + dataset, or None if no stops."""
+    stops = stop_words_for(dataset_name)
+    if not stops:
+        return None
+    eof = list(stops)
+    if getattr(tokenizer, "eos_token", None):
+        eof.append(tokenizer.eos_token)
+    prompt_len = tokenizer(
+        prompt, return_tensors="pt", add_special_tokens=add_special_tokens
+    )["input_ids"].shape[-1]
+    return StoppingCriteriaList(
+        [EndOfFunctionCriteria(prompt_len, eof, tokenizer)]
+    )
+
+
+@contextmanager
+def watermark_code_stopping(watermark, prompt: str, dataset_name: str):
+    """
+    Temporarily install dataset stop criteria on ``watermark.config.gen_kwargs``.
+
+    Applies to HF ``generate`` paths (KGW/SWEET/SynthID/Unbiased/…). Custom-loop
+    methods (EXPEdit/ITSEdit) ignore this; use ``postprocess_completion`` instead.
+    """
+    gen_kwargs = getattr(getattr(watermark, "config", None), "gen_kwargs", None)
+    tokenizer = getattr(getattr(watermark, "config", None), "generation_tokenizer", None)
+    if gen_kwargs is None or tokenizer is None:
+        yield
+        return
+
+    criteria = build_stopping_criteria(tokenizer, prompt, dataset_name)
+    if criteria is None:
+        yield
+        return
+
+    previous = gen_kwargs.get("stopping_criteria")
+    gen_kwargs["stopping_criteria"] = criteria
+    try:
+        yield
+    finally:
+        if previous is None:
+            gen_kwargs.pop("stopping_criteria", None)
+        else:
+            gen_kwargs["stopping_criteria"] = previous

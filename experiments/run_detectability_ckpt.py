@@ -53,24 +53,30 @@ from experiments.common import (
     resolve_dtype_name,
     write_json,
 )
+from evaluation.tools.code_completion import (
+    stop_words_for,
+    watermark_code_stopping,
+)
 from experiments.generation_cache import (
     CACHE_COMPLETION_EDITORS,
     build_cache_path,
+    finalize_completion,
     model_slug,
     save_generations,
-    strip_prompt,
 )
 from experiments.run_detectability import (
     ATTACK_CHOICES,
     DETECTOR_CHOICES,
     _score_texts,
+    add_threshold_args,
     build_attack_editors,
+    compute_detectability_metrics,
     maybe_wrap_gof,
+    metrics_output_tag,
     resolve_reverse,
     set_seed,
 )
 from detection.gof.adapter import DEFAULT_GOF_TESTS
-from evaluation.tools.success_rate_calculator import DynamicThresholdSuccessRateCalculator
 
 WATERMARKED = "watermarked"
 UNWATERMARKED = "unwatermarked"
@@ -172,6 +178,7 @@ def _build_generations_payload(
             "temperature": args.temperature,
             "dtype": resolve_dtype_name(args.dtype, args.device),
             "completion_editors": list(CACHE_COMPLETION_EDITORS),
+            "stop_words": stop_words_for(args.dataset),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "path": str(gens_path),
             "source": "run_detectability_ckpt",
@@ -222,6 +229,7 @@ def run(args: argparse.Namespace) -> dict:
         args.generations_path,
     )
 
+    watermark = None
     if todo:
         transformers_config = load_code_model(
             args.model,
@@ -244,12 +252,32 @@ def run(args: argparse.Namespace) -> dict:
                     _unit_seed(args.seed_base, kind, i, j, args.n_samples)
                 )
 
-            if kind == WATERMARKED:
-                raw = watermark.generate_watermarked_text(prompt)
-            else:
-                raw = watermark.generate_unwatermarked_text(prompt)
-            text = strip_prompt(raw, prompt)
-            score = _score_texts(detect_watermark, [text], attack_editors, prompt)[0]
+            with watermark_code_stopping(watermark, prompt, args.dataset):
+                if kind == WATERMARKED:
+                    raw = watermark.generate_watermarked_text(prompt)
+                else:
+                    raw = watermark.generate_unwatermarked_text(prompt)
+            text = finalize_completion(raw, prompt, args.dataset)
+            scored = _score_texts(detect_watermark, [text], attack_editors, prompt)
+            if not scored:
+                record = {
+                    "kind": kind,
+                    "index": i,
+                    "sample_index": j,
+                    "score": None,
+                    "invalid": True,
+                    "text": text,
+                    "seconds": round(time.time() - t0, 1),
+                }
+                _append_checkpoint(ckpt_path, record)
+                done[(kind, i, j)] = record
+                print(
+                    f"  [{n}/{len(todo)}] {kind:<14} task={i:<3} sample={j:<2} "
+                    f"score=skip/short ({record['seconds']:.1f}s elapsed)",
+                    flush=True,
+                )
+                continue
+            score = scored[0]
 
             record = {
                 "kind": kind,
@@ -270,21 +298,38 @@ def run(args: argparse.Namespace) -> dict:
         print("  nothing to do — all targeted samples already checkpointed")
 
     # Scores in the same order as run_detectability (task-major, then sample).
+    # Skip units marked invalid / unscored (e.g. SynthID length <= ngram_len).
     wm_scores: List[float] = []
     unwm_scores: List[float] = []
+    n_considered = 0
+    n_skipped = 0
+    n_skipped_watermarked = 0
+    n_skipped_unwatermarked = 0
     for i in range(n_tasks):
         for j in sample_js:
-            wm_scores.append(float(done[(WATERMARKED, i, j)]["score"]))
-            unwm_scores.append(float(done[(UNWATERMARKED, i, j)]["score"]))
-
-    reverse = resolve_reverse(args.algorithm, args.detector, args.reverse)
-    calculator = DynamicThresholdSuccessRateCalculator(
-        labels=["TPR", "F1", "FPR", "ACC"],
-        rule=args.rule,
-        target_fpr=args.target_fpr,
-        reverse=reverse,
+            n_considered += 1
+            wm_rec = done[(WATERMARKED, i, j)]
+            unwm_rec = done[(UNWATERMARKED, i, j)]
+            wm_invalid = bool(wm_rec.get("invalid") or wm_rec.get("score") is None)
+            unwm_invalid = bool(unwm_rec.get("invalid") or unwm_rec.get("score") is None)
+            if wm_invalid:
+                n_skipped_watermarked += 1
+            if unwm_invalid:
+                n_skipped_unwatermarked += 1
+            if wm_invalid or unwm_invalid:
+                n_skipped += 1
+                continue
+            wm_scores.append(float(wm_rec["score"]))
+            unwm_scores.append(float(unwm_rec["score"]))
+    print(
+        f"Skipped {n_skipped}/{n_considered} sample pair(s) "
+        f"(wm={n_skipped_watermarked}, unwm={n_skipped_unwatermarked}; "
+        f"detector invalid / length <= ngram_len)."
     )
-    metrics = calculator.calculate(wm_scores, unwm_scores)
+    reverse = resolve_reverse(args.algorithm, args.detector, args.reverse)
+    metrics = compute_detectability_metrics(
+        args, wm_scores, unwm_scores, watermark, reverse
+    )
 
     # Persist shared generations cache (same path / schema as run_detectability).
     gens_payload = _build_generations_payload(dataset, done, args, gens_path, n_tasks)
@@ -310,11 +355,17 @@ def run(args: argparse.Namespace) -> dict:
         "generations_path": str(gens_path),
         "checkpoint_path": str(ckpt_path),
         "lower_score_is_watermarked": reverse,
+        "threshold_mode": args.threshold_mode,
+        "n_considered": n_considered,
+        "n_scored": len(wm_scores),
+        "n_skipped": n_skipped,
+        "n_skipped_watermarked": n_skipped_watermarked,
+        "n_skipped_unwatermarked": n_skipped_unwatermarked,
         "metrics": metrics,
         "notes": (
-            "Checkpointed RQ2: TruncateTask completions, detect on completion only "
-            "(same logic as run_detectability). Per-unit JSONL under detect_ckpt/; "
-            "shared generations JSON written on completion/resume finish."
+            "Checkpointed RQ2: TruncateTask + dataset stop postprocess, detect on "
+            "completion only (same logic as run_detectability). Per-unit JSONL under "
+            "detect_ckpt/; shared generations JSON written on completion/resume finish."
         ),
         "wm_scores": wm_scores,
         "unwm_scores": unwm_scores,
@@ -322,10 +373,7 @@ def run(args: argparse.Namespace) -> dict:
 
     out_dir = ensure_output_dir(f"{args.output_dir}/detectability/{mode}")
     det_tag = args.detector if args.detector == "native" else f"gof-{args.gof_test}"
-    if args.rule == "target_fpr":
-        rule_tag = f"target_fpr{args.target_fpr:g}"
-    else:
-        rule_tag = args.rule
+    rule_tag = metrics_output_tag(args, metrics)
     out_path = (
         out_dir
         / f"{args.algorithm}_{args.dataset}_{args.attack}_{det_tag}_{rule_tag}.json"
@@ -393,8 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Default: all n_samples."
         ),
     )
-    parser.add_argument("--rule", type=str, default="best", choices=["best", "target_fpr"])
-    parser.add_argument("--target_fpr", type=float, default=0.01)
+    add_threshold_args(parser)
     parser.add_argument(
         "--reverse",
         type=str,

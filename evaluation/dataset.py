@@ -289,9 +289,14 @@ class MBPPDataset(BaseDataset):
             return test_list
         raise KeyError(f"MBPP record missing test/test_list: keys={list(item.keys())}")
 
+    @staticmethod
+    def _problem_text(item: Dict[str, Any]) -> str:
+        """Problem statement: local JSONL uses ``text``; HF sanitized uses ``prompt``."""
+        return item.get("text") or item.get("prompt") or item.get("description") or ""
+
     def _target_docstring_block(self, item: Dict[str, Any]) -> str:
         """InCoder-style target docstring; special-case task_id == 493 like code-watermark."""
-        text = item.get("text") or item.get("prompt") or item.get("description") or ""
+        text = self._problem_text(item)
         test_list = self._test_list_as_list(item)
         task_id = item.get("task_id")
         if task_id == 493:
@@ -321,7 +326,7 @@ class MBPPDataset(BaseDataset):
                 else:
                     train_tests_block = "\n".join(train_tests)
                 prompt += (
-                    f'"""\n{train_data["text"]} Your code should satisfy these tests:\n'
+                    f'"""\n{self._problem_text(train_data)} Your code should satisfy these tests:\n'
                     f'{train_tests_block}\n"""\n'
                 )
                 prompt += train_data["code"] + "\n"

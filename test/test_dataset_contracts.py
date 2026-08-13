@@ -99,6 +99,41 @@ class TestDatasetContracts(unittest.TestCase):
             self.assertIn("def mul", prompt)
             self.assertEqual(ds.get_reference(0)["eval_mode"], "mbpp_asserts")
 
+    def test_mbpp_few_shot_accepts_hf_prompt_field(self):
+        """HF mbpp/sanitized uses ``prompt`` instead of ``text``."""
+        with tempfile.TemporaryDirectory() as tmp:
+            test_row = {
+                "task_id": 11,
+                "prompt": "Write a function to remove characters.",
+                "code": "def remove_Occ(s, ch):\n    return s\n",
+                "test_list": ['assert remove_Occ("hello","l") == "heo"'],
+            }
+            train_rows = [
+                {
+                    "task_id": 100 + i,
+                    "prompt": f"Train problem {i}.",
+                    "code": f"def f{i}():\n    return {i}\n",
+                    "test_list": [f"assert f{i}() == {i}"],
+                }
+                for i in range(3)
+            ]
+            test_path = Path(tmp) / "mbpp.jsonl"
+            train_path = Path(tmp) / "mbpp_train.jsonl"
+            test_path.write_text(json.dumps(test_row) + "\n", encoding="utf-8")
+            train_path.write_text(
+                "\n".join(json.dumps(r) for r in train_rows) + "\n", encoding="utf-8"
+            )
+            ds = MBPPDataset(
+                data_source=str(test_path),
+                train_data_source=str(train_path),
+                max_samples=1,
+                few_shot=True,
+                few_shot_k=3,
+            )
+            prompt = ds.get_prompt(0)
+            self.assertIn(test_row["prompt"], prompt)
+            self.assertIn("Train problem", prompt)
+
     def test_mbpp_task_493_uses_single_test(self):
         with tempfile.TemporaryDirectory() as tmp:
             test_path = Path(tmp) / "mbpp.jsonl"

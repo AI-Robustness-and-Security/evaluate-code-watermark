@@ -379,9 +379,7 @@ class SynthIDLogitsProcessor(LogitsProcessor):
             updated_scores = self.utils.update_scores_distortionary(
                 scores_top_k, g_values, self.config.num_leaves
             )
-            is_repeated = torch.tensor(
-                [False] * batch_size, device=self.device
-            ).unsqueeze(1)
+            is_repeated = torch.tensor([False] * batch_size, device=self.device)
 
         # Return original scores if context is repeated, otherwise return updated scores.
         # return torch.where(is_repeated, scores, updated_scores) # THIS LINE WAS REMOVED.
@@ -437,7 +435,7 @@ class SynthIDLogitsProcessor(LogitsProcessor):
 
         Returns:
             G values (batch_size, input_len - (ngram_len - 1), depth).
-        """ 
+        """
         ngrams = input_ids.unfold(dimension=1, size=self.ngram_len, step=1)
         ngram_keys = self.compute_ngram_keys(ngrams)
         return self.sample_g_values(ngram_keys)
@@ -524,7 +522,7 @@ class SynthIDLogitsProcessor(LogitsProcessor):
         Returns:
             Repetitions mask (batch_size, input_len - (ngram_len - 1)).
         """
-        batch_size, _ = input_ids.shape
+        batch_size, input_len = input_ids.shape
         state = SynthIDState(
             batch_size=batch_size,
             ngram_len=self.ngram_len,
@@ -596,14 +594,18 @@ class SynthID(BaseWatermark):
         Returns:
             pivotal: np.ndarray shape (seq_len_after_ngram,)
             g_values: np.ndarray shape (seq_len_after_ngram, depth)
+            For texts of length ``<= ngram_len``, returns empty arrays (caller skips).
         """
         encoded_text = self.config.generation_tokenizer(
             text,
             return_tensors="pt",
             add_special_tokens=False,
         )["input_ids"].to(self.config.device)
+        if encoded_text.shape[-1] <= self.config.ngram_len:
+            empty = np.array([], dtype=np.float64)
+            return empty, np.zeros((0, self.watermarking_depth), dtype=np.float64)
         g_values = self.logits_processor.compute_g_values(encoded_text)
-        pivotal = torch.mean(g_values, dim=-1)
+        pivotal = torch.mean(g_values.float(), dim=-1)
         return pivotal.squeeze().cpu().numpy(), g_values.squeeze().cpu().numpy()
 
     @property
@@ -619,7 +621,9 @@ class SynthID(BaseWatermark):
             return_dict (bool): Whether to return results as dictionary
             
         Returns:
-            Union[Dict[str, Union[bool, float]], Tuple[bool, float]]: Detection results
+            Union[Dict[str, Union[bool, float]], Tuple[bool, float]]: Detection results.
+            Texts of length ``<= ngram_len`` are not scored: dict form sets
+            ``invalid=True`` and ``score=None`` so callers can skip them.
         """
         # Encode text to token ids
         encoded_text = self.config.generation_tokenizer(
@@ -627,6 +631,12 @@ class SynthID(BaseWatermark):
             return_tensors="pt", 
             add_special_tokens=False
         )["input_ids"].to(self.config.device)
+
+        # Too short for an n-gram: skip (do not invent a neutral score).
+        if encoded_text.shape[-1] <= self.config.ngram_len:
+            if return_dict:
+                return {"is_watermarked": False, "score": None, "invalid": True}
+            return (False, None)
         
         # Compute g-values for the text
         g_values = self.logits_processor.compute_g_values(encoded_text)
@@ -646,7 +656,7 @@ class SynthID(BaseWatermark):
             combined_mask = eos_mask
         
         # Calculate mean score
-        g_values_np = g_values.cpu().numpy()
+        g_values_np = g_values.float().cpu().numpy()
         mask_np = combined_mask.cpu().numpy()
         score = self.detector.detect(g_values_np, mask_np)[0]  # Take first element as we have batch_size=1
     

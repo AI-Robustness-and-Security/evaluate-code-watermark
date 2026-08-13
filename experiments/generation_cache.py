@@ -13,13 +13,20 @@ from typing import Any, Dict, List, Optional
 
 from tqdm import tqdm
 
+from evaluation.tools.code_completion import (
+    postprocess_completion,
+    stop_words_for,
+    watermark_code_stopping,
+)
 from evaluation.tools.text_editor import TruncateTaskTextEditor
 from experiments.common import ensure_output_dir, write_json
 
-# Shared cache stores prompt-stripped completions only (MarkLLM TruncateTask).
-# RQ1 (Pass@k) applies CodeGenerationTextEditor at eval time; RQ2 detects on
-# these completions as-is — matching WatermarkedTextDetectionPipeline.
-CACHE_COMPLETION_EDITORS = ("TruncateTaskTextEditor",)
+# Shared cache stores prompt-stripped + dataset-stop-truncated completions
+# (code-watermark postprocess). RQ1/RQ2 both consume these texts as-is.
+CACHE_COMPLETION_EDITORS = (
+    "TruncateTaskTextEditor",
+    "code_completion.postprocess_completion",
+)
 
 
 def model_slug(model_name: str) -> str:
@@ -59,17 +66,23 @@ def strip_prompt(text: str, prompt: str) -> str:
     return TruncateTaskTextEditor().edit(text, prompt)
 
 
+def finalize_completion(raw_text: str, prompt: str, dataset_name: str) -> str:
+    """Strip prompt, then truncate at dataset stop words (code-watermark)."""
+    return postprocess_completion(strip_prompt(raw_text, prompt), dataset_name)
+
+
 def generate_samples_for_dataset(
     watermark,
     dataset,
     n_samples: int,
+    dataset_name: str,
     show_progress: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Generate n_samples watermarked and unwatermarked completions per prompt.
 
-    Stores TruncateTask completions (prompt stripped). Does not apply
-    CodeGenerationTextEditor — that is quality-only postprocessing.
+    Uses HF StoppingCriteria when the watermark path calls ``generate``, then
+    stores TruncateTask + dataset-stop-truncated completions for detect/Pass@k.
     """
     tasks: List[Dict[str, Any]] = []
     indices = range(dataset.prompt_nums)
@@ -83,10 +96,11 @@ def generate_samples_for_dataset(
         wm_list: List[str] = []
         unwm_list: List[str] = []
         for _ in range(n_samples):
-            wm_raw = watermark.generate_watermarked_text(prompt)
-            unwm_raw = watermark.generate_unwatermarked_text(prompt)
-            wm_list.append(strip_prompt(wm_raw, prompt))
-            unwm_list.append(strip_prompt(unwm_raw, prompt))
+            with watermark_code_stopping(watermark, prompt, dataset_name):
+                wm_raw = watermark.generate_watermarked_text(prompt)
+                unwm_raw = watermark.generate_unwatermarked_text(prompt)
+            wm_list.append(finalize_completion(wm_raw, prompt, dataset_name))
+            unwm_list.append(finalize_completion(unwm_raw, prompt, dataset_name))
 
         tasks.append(
             {
@@ -135,7 +149,6 @@ def generate_or_load(
             raise ValueError(
                 f"Cache n_samples={meta.get('n_samples')} != requested {n_samples}: {path}"
             )
-        # Soft checks — warn via print rather than fail on model string mismatches
         if meta.get("algorithm") and meta["algorithm"] != algorithm:
             raise ValueError(
                 f"Cache algorithm={meta.get('algorithm')} != requested {algorithm}: {path}"
@@ -149,7 +162,11 @@ def generate_or_load(
 
     print(f"Generating n_samples={n_samples} → {path}")
     tasks = generate_samples_for_dataset(
-        watermark, dataset, n_samples=n_samples, show_progress=show_progress
+        watermark,
+        dataset,
+        n_samples=n_samples,
+        dataset_name=dataset_name,
+        show_progress=show_progress,
     )
     payload = {
         "meta": {
@@ -163,6 +180,7 @@ def generate_or_load(
             "temperature": temperature,
             "dtype": dtype,
             "completion_editors": list(CACHE_COMPLETION_EDITORS),
+            "stop_words": stop_words_for(dataset_name),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "path": str(path),
         },

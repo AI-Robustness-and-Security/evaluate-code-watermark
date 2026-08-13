@@ -106,7 +106,14 @@ class GoFDetector:
         for text in texts:
             pivotal, _g = watermark.get_pivotal(text)
             pivotal = np.asarray(pivotal, dtype=float).reshape(-1)
+            if pivotal.size == 0:
+                # Shorter than ngram_len — omit (do not fail the run).
+                continue
             raw_pivots.append(pivotal)
+
+        if not raw_pivots:
+            # All texts too short: empty matrix; detect_watermark maps this to invalid.
+            return np.zeros((0, 0), dtype=float)
 
         matrix = pad_pivots_to_matrix(raw_pivots, max_tokens=max_tokens)
         return transform_mean_g_to_uniform(matrix, depth=depth)
@@ -176,6 +183,11 @@ class GoFDetector:
     ) -> List[Dict[str, Union[bool, float]]]:
         """Return [{is_watermarked, score}, ...] for each text (batch-aligned length)."""
         pivots = self.extract_pivots(watermark, texts, max_tokens=max_tokens)
+        if pivots.size == 0:
+            return [
+                {"is_watermarked": False, "score": None, "invalid": True}
+                for _ in texts
+            ]
         result = self.score_matrix(pivots)
         out: List[Dict[str, Union[bool, float]]] = []
         for score, flagged in zip(result["scores"], result["is_watermarked"]):
