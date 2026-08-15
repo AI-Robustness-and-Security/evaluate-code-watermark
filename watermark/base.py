@@ -18,10 +18,31 @@
 #              inherited by the watermark classes of the library.
 # ===============================================================
 
-from typing import Union
+from typing import Optional, Union
 from utils.utils import load_config_file
 from utils.transformers_config import TransformersConfig
 from visualize.data_for_visualization import DataForVisualization
+
+
+def unscored_detection(return_dict: bool = True) -> Union[dict, tuple]:
+    """RQ2 skip contract: text cannot be scored (too short / empty window).
+
+    Runners (`run_detectability`, `run_detectability_ckpt`) omit
+    ``invalid`` / ``score is None`` pairs from TPR/FPR instead of treating
+    them as 0.5 / z=0 / p=1.
+    """
+    if return_dict:
+        return {"is_watermarked": False, "score": None, "invalid": True}
+    return (False, None)
+
+
+def min_detect_context_len(config) -> Optional[int]:
+    """Hash / n-gram window length, or ``None`` if the detector scores the whole sequence."""
+    for attr in ("ngram_len", "ngram", "prefix_length"):
+        value = getattr(config, attr, None)
+        if value is not None:
+            return int(value)
+    return None
 
 
 class BaseConfig:

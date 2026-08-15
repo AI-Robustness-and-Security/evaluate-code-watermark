@@ -240,12 +240,19 @@ if needed. The JSON field `lower_score_is_watermarked` records the choice.
   the algorithm config cut (SynthID `threshold`, KGW/SWEET `z_threshold`,
   Unbiased/EXPEdit/ITSEdit `p_threshold`).
 
-Short SynthID texts (token length `<= ngram_len`, default 5) are **not**
-scored as 0.5. Native and GoF detectors return `invalid=True` /
-`score=None`; RQ2 skips those pairs and records `n_considered`,
-`n_scored`, `n_skipped` (split by WM / unWM) in the JSON. HumanEval stop
-truncation often leaves ~30–40 tokens, so a non-trivial fraction can be
-skipped — that is expected, not a crash.
+Short texts that cannot be scored are **not** given a dummy 0.5 / z=0 /
+p=1. Each detector returns `invalid=True` / `score=None` when its window
+is empty:
+
+- SynthID: token length `<= ngram_len` (default 5)
+- KGW / SWEET / Unbiased: `<= prefix_length` (1 / 1 / 5); SWEET also skips
+  when entropy filtering leaves no tokens
+- PF: `<= ngram` (default 8) — previously scored as 0
+- EXPEdit / ITSEdit: empty encoding only (no n-gram window)
+
+RQ2 skips those pairs and records `n_considered`, `n_scored`, `n_skipped`
+(split by WM / unWM) in the JSON. HumanEval stop truncation often leaves
+very short bodies, so a non-trivial skip rate is expected, not a crash.
 
 ```bash
 python -m experiments.run_detectability \
@@ -326,6 +333,7 @@ Outputs: `outputs/generations/`, `outputs/quality/`, `outputs/detectability/{cle
 python -m unittest \
   test.test_pass_at_k test.test_dataset_contracts \
   test.test_code_completion test.test_synthid_sum_probs \
+  test.test_synthid_short_sequence test.test_detect_short_sequence \
   test.test_detectability_metrics -v
 ```
 
@@ -354,6 +362,7 @@ skip-not-score for short SynthID completions. Do **not** commit
 | `scripts/postprocess_generations_cache.py` | Offline stop-truncate an existing `outputs/generations/` JSON (avoid regenerating) |
 | `scripts/__init__.py` | Package marker so `python -m scripts.postprocess_generations_cache` works |
 | `test/test_code_completion.py` | Stop-cut / nested-`if` / column-0 helper tests |
+| `test/test_detect_short_sequence.py` | Skip contract for KGW/SWEET/Unbiased/PF/EXPEdit/ITSEdit when too short |
 
 ### Edited
 
@@ -364,7 +373,9 @@ skip-not-score for short SynthID completions. Do **not** commit
 | `experiments/run_detectability_ckpt.py` | Same detect / skip / threshold logic as the non-ckpt runner |
 | `experiments/run_quality.py` | Stop-truncate (idempotent) instead of `CodeGenerationTextEditor`; still `prompt + completion` for `code_eval` |
 | `evaluation/tools/success_rate_calculator.py` | `get_roc_auc` / `get_tpr` / `find_code_start`; `FundamentalSuccessRateCalculator` score+threshold cuts; dynamic `target_fpr` uses ROC TPR |
-| `watermark/synthid/synthid.py` | Length `<= ngram_len` → `invalid` / `score=None` (not 0.5); bfloat16 `.float()` before numpy; empty pivots for GoF |
+| `watermark/synthid/synthid.py` | Length `<= ngram_len` → `invalid` / `score=None` (not 0.5); empty `unfold`; bfloat16 `.float()` before numpy |
+| `watermark/kgw/kgw.py`, `sweet/sweet.py`, `unbiased/unbiased.py`, `pf/pf.py`, `exp_edit/exp_edit.py`, `its_edit/its_edit.py` | Same `unscored_detection` skip in `detect_watermark` (prefix/n-gram/empty) |
+| `watermark/base.py` | Shared `unscored_detection` / `min_detect_context_len` |
 | `detection/gof/adapter.py`, `detection/gof/wrapper.py` | Skip / `invalid` for empty or short SynthID pivots |
 | `evaluation/dataset.py` | MBPP few-shot: read problem text from `text` **or** HF `prompt` |
 | `test/test_detectability_metrics.py`, `test/test_dataset_contracts.py` | ROC TPR@FPR, skip counts, MBPP prompt-field contract |

@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from detection.gof.adapter import GoFDetector
+from watermark.base import min_detect_context_len, unscored_detection
 
 
 class WatermarkWithGoFDetection:
@@ -38,17 +39,19 @@ class WatermarkWithGoFDetection:
         return self._watermark.generate_unwatermarked_text(prompt, *args, **kwargs)
 
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
-        # Skip short SynthID texts at detection time (no exception).
-        ngram_len = getattr(self._watermark.config, "ngram_len", None)
+        # Skip short texts at detection time (no exception). Window is
+        # ngram_len (SynthID), ngram (PF), or prefix_length (KGW/SWEET/Unbiased).
+        min_len = min_detect_context_len(self._watermark.config)
         tokenizer = getattr(self._watermark.config, "generation_tokenizer", None)
-        if ngram_len is not None and tokenizer is not None:
-            ids = tokenizer(text, add_special_tokens=False)["input_ids"]
-            if ids and isinstance(ids[0], list):
+        if min_len is not None and tokenizer is not None:
+            encoded = tokenizer(text, add_special_tokens=False)
+            ids = encoded["input_ids"] if isinstance(encoded, dict) else encoded
+            if hasattr(ids, "tolist"):
+                ids = ids.tolist()
+            if ids and isinstance(ids[0], (list, tuple)):
                 ids = ids[0]
-            if len(ids) <= int(ngram_len):
-                if return_dict:
-                    return {"is_watermarked": False, "score": None, "invalid": True}
-                return (False, None)
+            if len(ids) <= int(min_len):
+                return unscored_detection(return_dict)
 
         return self._gof.detect_watermark(
             self._watermark,

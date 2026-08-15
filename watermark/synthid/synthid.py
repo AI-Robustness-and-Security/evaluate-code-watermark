@@ -21,7 +21,7 @@ import torch
 import numpy as np
 from math import sqrt
 from functools import partial
-from ..base import BaseWatermark, BaseConfig
+from ..base import BaseWatermark, BaseConfig, unscored_detection
 from .detector import get_detector
 from utils.utils import load_config_file
 from utils.transformers_config import TransformersConfig
@@ -436,6 +436,14 @@ class SynthIDLogitsProcessor(LogitsProcessor):
         Returns:
             G values (batch_size, input_len - (ngram_len - 1), depth).
         """
+        batch_size, input_len = input_ids.shape
+        depth = len(self.config.keys)
+        if input_len < self.ngram_len:
+            return torch.zeros(
+                (batch_size, 0, depth),
+                device=input_ids.device,
+                dtype=torch.float32,
+            )
         ngrams = input_ids.unfold(dimension=1, size=self.ngram_len, step=1)
         ngram_keys = self.compute_ngram_keys(ngrams)
         return self.sample_g_values(ngram_keys)
@@ -523,6 +531,12 @@ class SynthIDLogitsProcessor(LogitsProcessor):
             Repetitions mask (batch_size, input_len - (ngram_len - 1)).
         """
         batch_size, input_len = input_ids.shape
+        if input_len < self.ngram_len:
+            return torch.zeros(
+                (batch_size, 0),
+                device=input_ids.device,
+                dtype=torch.long,
+            )
         state = SynthIDState(
             batch_size=batch_size,
             ngram_len=self.ngram_len,
@@ -634,9 +648,7 @@ class SynthID(BaseWatermark):
 
         # Too short for an n-gram: skip (do not invent a neutral score).
         if encoded_text.shape[-1] <= self.config.ngram_len:
-            if return_dict:
-                return {"is_watermarked": False, "score": None, "invalid": True}
-            return (False, None)
+            return unscored_detection(return_dict)
         
         # Compute g-values for the text
         g_values = self.logits_processor.compute_g_values(encoded_text)

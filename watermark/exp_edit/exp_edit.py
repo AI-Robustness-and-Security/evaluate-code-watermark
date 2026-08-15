@@ -20,7 +20,7 @@
 import torch
 import numpy as np
 from math import log
-from ..base import BaseWatermark, BaseConfig
+from ..base import BaseWatermark, BaseConfig, unscored_detection
 from .mersenne import MersenneRNG
 from utils.utils import load_config_file
 try:
@@ -158,6 +158,8 @@ class EXPEdit(BaseWatermark):
         """Detect watermark in the text."""
 
         encoded_text = self.config.generation_tokenizer.encode(text, return_tensors='pt', add_special_tokens=False).numpy()[0]
+        if encoded_text.size == 0:
+            return unscored_detection(return_dict)
 
         test_result, _ = self.utils.one_run(encoded_text, self.utils.xi.numpy())
 

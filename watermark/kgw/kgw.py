@@ -20,7 +20,7 @@
 import torch
 from math import sqrt
 from functools import partial
-from ..base import BaseWatermark, BaseConfig
+from ..base import BaseWatermark, BaseConfig, unscored_detection
 from utils.utils import load_config_file
 from utils.transformers_config import TransformersConfig
 from exceptions.exceptions import AlgorithmNameMismatchError
@@ -238,6 +238,11 @@ class KGW(BaseWatermark):
 
         # Encode the text
         encoded_text = self.config.generation_tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0].to(self.config.device)
+
+        # Need prefix_length context tokens plus at least one token to score.
+        # Shorter texts would raise in score_sequence (and _f_* would hash OOB).
+        if encoded_text.numel() <= self.config.prefix_length:
+            return unscored_detection(return_dict)
 
         # Compute z_score using a utility method
         z_score, _ = self.utils.score_sequence(encoded_text)

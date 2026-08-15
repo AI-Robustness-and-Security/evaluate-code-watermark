@@ -20,7 +20,7 @@ import torch
 from math import sqrt
 
 from functools import partial
-from ..base import BaseWatermark, BaseConfig
+from ..base import BaseWatermark, BaseConfig, unscored_detection
 from utils.utils import load_config_file
 from utils.transformers_config import TransformersConfig
 from exceptions.exceptions import AlgorithmNameMismatchError
@@ -217,9 +217,21 @@ class SWEET(BaseWatermark):
         # encode text
         encoded_text = self.config.generation_tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0].to(self.config.device)
 
+        if encoded_text.numel() <= self.config.prefix_length:
+            return unscored_detection(return_dict)
+
         # calculate entropy
         entropy_list = self.utils.calculate_entropy(self.config.generation_model, encoded_text)
-        
+
+        n_low_ent = sum(
+            1
+            for e in entropy_list[self.config.prefix_length :]
+            if e <= self.config.entropy_threshold
+        )
+        if len(encoded_text) - self.config.prefix_length - n_low_ent < 1:
+            # All candidate tokens filtered as low-entropy: z-score denom is 0.
+            return unscored_detection(return_dict)
+
         # compute z_score
         z_score, _, _ = self.utils.score_sequence(encoded_text, entropy_list)
 

@@ -23,7 +23,7 @@ import numpy as np
 from scipy.stats import gamma
 from sympy.physics.units import temperature
 
-from ..base import BaseConfig, BaseWatermark
+from ..base import BaseConfig, BaseWatermark, unscored_detection
 from utils.transformers_config import TransformersConfig
 
 # PF algorithm configuration class
@@ -253,6 +253,11 @@ class PF(BaseWatermark):
 
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
         """Detect watermark in the text."""
+
+        tokens_id = self.config.generation_tokenizer.encode(text, add_special_tokens=False)
+        # Scoring starts at position ngram+1; shorter texts used to get score 0.
+        if len(tokens_id) <= self.config.ngram:
+            return unscored_detection(return_dict)
 
         scores = self.utils.get_scores_by_t(text)
         score = self.utils.get_scores(scores)

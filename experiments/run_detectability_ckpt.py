@@ -298,7 +298,7 @@ def run(args: argparse.Namespace) -> dict:
         print("  nothing to do — all targeted samples already checkpointed")
 
     # Scores in the same order as run_detectability (task-major, then sample).
-    # Skip units marked invalid / unscored (e.g. SynthID length <= ngram_len).
+    # Skip units marked invalid / unscored (too short for that detector).
     wm_scores: List[float] = []
     unwm_scores: List[float] = []
     n_considered = 0
@@ -324,7 +324,7 @@ def run(args: argparse.Namespace) -> dict:
     print(
         f"Skipped {n_skipped}/{n_considered} sample pair(s) "
         f"(wm={n_skipped_watermarked}, unwm={n_skipped_unwatermarked}; "
-        f"detector invalid / length <= ngram_len)."
+        f"detector invalid / too short to score)."
     )
     reverse = resolve_reverse(args.algorithm, args.detector, args.reverse)
     metrics = compute_detectability_metrics(

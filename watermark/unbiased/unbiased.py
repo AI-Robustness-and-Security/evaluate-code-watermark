@@ -26,7 +26,7 @@ from typing import Tuple, Union
 import torch.nn.functional as F
 from math import sqrt
 from functools import partial
-from ..base import BaseWatermark, BaseConfig
+from ..base import BaseWatermark, BaseConfig, unscored_detection
 from utils.utils import load_config_file
 from utils.transformers_config import TransformersConfig
 from exceptions.exceptions import AlgorithmNameMismatchError
@@ -410,6 +410,13 @@ class UnbiasedWatermark(BaseWatermark):
         
         # Set the state indicator to 1 for detection
         self.utils.state_indicator = 1
+
+        encoded = self.config.generation_tokenizer(
+            text, return_tensors="pt", add_special_tokens=False
+        )["input_ids"]
+        if encoded.numel() <= self.config.prefix_length:
+            self.utils.cc_history.clear()
+            return unscored_detection(return_dict)
         
         # Compute z-score using a utility method
         p_val, _ = self.utils.score_sequence(text)

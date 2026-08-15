@@ -20,7 +20,7 @@
 import torch
 import numpy as np
 from math import log
-from ..base import BaseWatermark, BaseConfig
+from ..base import BaseWatermark, BaseConfig, unscored_detection
 from .mersenne import MersenneRNG
 from utils.utils import load_config_file
 try:
@@ -292,9 +292,11 @@ class ITSEdit(BaseWatermark):
     
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
         """Detect watermark in the text."""
+        encoded_text = self.config.generation_tokenizer.encode(text, return_tensors='pt', truncation=True,max_length=2048)[0]
+        if encoded_text.numel() == 0:
+            return unscored_detection(return_dict)
         torch.manual_seed(self.config.key)
         seeds = torch.randint(2**32, (self.config.sequence_length,))
-        encoded_text = self.config.generation_tokenizer.encode(text, return_tensors='pt', truncation=True,max_length=2048)[0]
         test_stat = lambda tokens,n,k,generator,vocab_size,null=False : self.utils.phi(tokens=tokens,
                                                                         n=n,
                                                                         k=k,

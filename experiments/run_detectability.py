@@ -258,8 +258,10 @@ def _score_texts(
 ) -> List[float]:
     """Score cached completions only (no prompt prepend — matches MarkLLM pipeline).
 
-    Texts marked ``invalid`` by the detector (e.g. SynthID length ``<= ngram_len``)
-    are skipped and omitted from the returned list.
+    Texts marked ``invalid`` by the detector (too short to hash / n-gram /
+    score, e.g. SynthID length ``<= ngram_len``, KGW/SWEET/Unbiased
+    ``<= prefix_length``, PF ``<= ngram``, empty EXPEdit/ITSEdit) are skipped
+    and omitted from the returned list.
     """
     scores: List[float] = []
     for text in texts:
@@ -353,7 +355,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
     print(
         f"Skipped {n_skipped}/{n_considered} sample pair(s) "
         f"(wm={n_skipped_watermarked}, unwm={n_skipped_unwatermarked}; "
-        f"detector invalid / length <= ngram_len)."
+        f"detector invalid / too short to score)."
     )
 
     reverse = resolve_reverse(args.algorithm, args.detector, args.reverse)
