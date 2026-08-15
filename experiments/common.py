@@ -287,11 +287,14 @@ def load_code_model(
     device = resolve_device(device)
     resolved_dtype = resolve_torch_dtype(dtype, device=device)
     print(f"Loading model {model_name} on device={device} dtype={dtype_name(resolved_dtype)}")
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    # OpenCoder and similar HF repos ship custom tokenizer/model code; without
+    # this, from_pretrained prompts interactively and then times out.
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
     # Prefer `dtype=` (transformers ≥4.56); `torch_dtype=` is deprecated.
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
         dtype=resolved_dtype,
+        trust_remote_code=True,
     ).to(device)
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
