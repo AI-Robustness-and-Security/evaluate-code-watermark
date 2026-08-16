@@ -155,6 +155,8 @@ python -m experiments.run_generate \
   --n_samples 20 --max_samples 20 --temperature 0.2 --seed 42
 ```
 
+`--prompt_mode` (default `completion`) is how the dataset prompt is fed to generate. `completion` is the raw task prefix (StarCoder-style fill-in). `instruct` wraps that prefix with the tokenizer chat template (user turn, `add_generation_prompt=True`) for chat/instruct models such as Qwen2.5-Coder-Instruct. Completions are still prompt-stripped for detect and Pass@k; the cache keeps the original dataset prompt. Instruct caches use an `_instruct` suffix so they do not overwrite completion runs.
+
 **Quality — unbiased Pass@k** (Chen et al. Fig. 3 via HF `code_eval`; HumanEval / MBPP):
 
 ```bash
@@ -308,7 +310,7 @@ Prompts and references follow [code-watermark](../code-watermark) `lm_eval` task
 
 Run from `evaluate-code-watermark/`.
 
-Shared flags include: `--algorithm`, `--dataset`, `--model`, `--dtype` (default `bfloat16`), `--n_samples`, `--pass_k`, `--temperature`, `--seed`, `--reuse_generations` / `--force_regenerate`, `--generations_path`, `--detect_sample_index` (RQ2: score the `i`-th sample per prompt when `n_samples > 1`), `--from_huggingface`, `--mbpp_zero_shot`, … Device/dtype are independent of `--detector native` vs `gof`.
+Shared flags include: `--algorithm`, `--dataset`, `--model`, `--dtype` (default `bfloat16`), `--prompt_mode {completion,instruct}` (default `completion`), `--n_samples`, `--pass_k`, `--temperature`, `--seed`, `--reuse_generations` / `--force_regenerate`, `--generations_path`, `--detect_sample_index` (RQ2: score the `i`-th sample per prompt when `n_samples > 1`), `--from_huggingface`, `--mbpp_zero_shot`, … Device/dtype are independent of `--detector native` vs `gof`.
 
 ```bash
 # RQ3 — length / entropy vs detection
@@ -358,7 +360,7 @@ skip-not-score for short SynthID completions. Do **not** commit
 
 | File | Role |
 |---|---|
-| `evaluation/tools/code_completion.py` | HumanEval/MBPP stop lists, `stop_at_stop_token` / `first_block`, `truncate_at_dedent`, HF `EndOfFunctionCriteria`, `watermark_code_stopping` |
+| `evaluation/tools/code_completion.py` | HumanEval/MBPP stop lists, `stop_at_stop_token` / `first_block`, `truncate_at_dedent`, HF `EndOfFunctionCriteria`, `watermark_code_stopping`, `format_generation_prompt` |
 | `scripts/postprocess_generations_cache.py` | Offline stop-truncate an existing `outputs/generations/` JSON (avoid regenerating) |
 | `scripts/__init__.py` | Package marker so `python -m scripts.postprocess_generations_cache` works |
 | `test/test_code_completion.py` | Stop-cut / nested-`if` / column-0 helper tests |
@@ -368,8 +370,9 @@ skip-not-score for short SynthID completions. Do **not** commit
 
 | File | What changed |
 |---|---|
-| `experiments/generation_cache.py` | `StoppingCriteria` during generate; store TruncateTask **+** stop-truncated completions; record `stop_words` in cache meta |
-| `experiments/run_detectability.py` | `--threshold_mode {dynamic,fixed}`; sklearn ROC `get_tpr` for `target_fpr`; skip `invalid` / `score=None`; JSON skip counts |
+| `experiments/common.py` | `--prompt_mode {completion,instruct}`; `trust_remote_code=True` on model/tokenizer load |
+| `experiments/generation_cache.py` | `StoppingCriteria` during generate; TruncateTask + stop-truncated cache; `--prompt_mode` wrap / instruct filename suffix |
+| `experiments/run_detectability.py` | `--threshold_mode {dynamic,fixed}`; ROC TPR@FPR; skip `invalid`; detect JSON names include model slug |
 | `experiments/run_detectability_ckpt.py` | Same detect / skip / threshold logic as the non-ckpt runner |
 | `experiments/run_quality.py` | Stop-truncate (idempotent) instead of `CodeGenerationTextEditor`; still `prompt + completion` for `code_eval` |
 | `evaluation/tools/success_rate_calculator.py` | `get_roc_auc` / `get_tpr` / `find_code_start`; `FundamentalSuccessRateCalculator` score+threshold cuts; dynamic `target_fpr` uses ROC TPR |

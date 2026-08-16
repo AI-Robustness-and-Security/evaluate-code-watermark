@@ -57,7 +57,12 @@ from experiments.common import (
     resolve_dtype_name,
     write_json,
 )
-from experiments.generation_cache import build_cache_path, generate_or_load
+from experiments.generation_cache import (
+    build_cache_path,
+    generate_or_load,
+    model_slug,
+    prompt_mode_filename_suffix,
+)
 
 ATTACK_CHOICES = ["none", "word_deletion"]
 DETECTOR_CHOICES = ["native", "gof"]
@@ -174,6 +179,17 @@ def metrics_output_tag(args: argparse.Namespace, metrics: dict) -> str:
     if args.rule == "target_fpr":
         return f"target_fpr{args.target_fpr:g}"
     return args.rule
+
+
+def detectability_json_filename(args: argparse.Namespace, metrics: dict) -> str:
+    """Match generation-cache naming: include model (and instruct suffix)."""
+    det_tag = args.detector if args.detector == "native" else f"gof-{args.gof_test}"
+    rule_tag = metrics_output_tag(args, metrics)
+    suffix = prompt_mode_filename_suffix(getattr(args, "prompt_mode", "completion"))
+    return (
+        f"{args.algorithm}_{args.dataset}_{model_slug(args.model)}"
+        f"_{args.attack}_{det_tag}_{rule_tag}{suffix}.json"
+    )
 
 
 def add_threshold_args(parser: argparse.ArgumentParser) -> None:
@@ -313,6 +329,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
         config_path=args.config_path,
         temperature=args.temperature,
         dtype=resolve_dtype_name(args.dtype, args.device),
+        prompt_mode=args.prompt_mode,
     )
     gens_path = build_cache_path(
         args.output_dir,
@@ -321,6 +338,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
         args.model,
         args.n_samples,
         args.generations_path,
+        prompt_mode=args.prompt_mode,
     )
 
     detect_watermark = maybe_wrap_gof(watermark, args)
@@ -380,6 +398,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
         "detect_sample_index": args.detect_sample_index,
         "force_regenerate": args.force_regenerate,
         "generations_path": str(gens_path),
+        "prompt_mode": args.prompt_mode,
         "lower_score_is_watermarked": reverse,
         "threshold_mode": args.threshold_mode,
         "n_considered": n_considered,
@@ -398,12 +417,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
     }
 
     out_dir = ensure_output_dir(f"{args.output_dir}/detectability/{mode}")
-    det_tag = args.detector if args.detector == "native" else f"gof-{args.gof_test}"
-    rule_tag = metrics_output_tag(args, metrics)
-    out_path = (
-        out_dir
-        / f"{args.algorithm}_{args.dataset}_{args.attack}_{det_tag}_{rule_tag}.json"
-    )
+    out_path = out_dir / detectability_json_filename(args, metrics)
     write_json(out_path, payload)
     print(f"Wrote {out_path}")
     print(f"Generations: {gens_path}")

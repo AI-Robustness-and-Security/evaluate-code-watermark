@@ -26,7 +26,7 @@ import csv
 import math
 from collections import Counter
 
-from evaluation.tools.text_editor import TruncateTaskTextEditor
+from evaluation.tools.code_completion import format_generation_prompt
 from experiments.common import (
     add_shared_args,
     chdir_project_root,
@@ -36,6 +36,7 @@ from experiments.common import (
     load_watermark,
     write_json,
 )
+from experiments.generation_cache import strip_prompt
 
 
 def _char_entropy(text: str) -> float:
@@ -76,13 +77,13 @@ def run_mechanism(args: argparse.Namespace) -> dict:
     )
     watermark = load_watermark(args.algorithm, transformers_config, args.config_path)
     tokenizer = transformers_config.tokenizer
-    editor = TruncateTaskTextEditor()
 
     rows = []
     for i in range(dataset.prompt_nums):
         prompt = dataset.get_prompt(i)
-        wm_text = watermark.generate_watermarked_text(prompt)
-        wm_text = editor.edit(wm_text, prompt)
+        gen_prompt = format_generation_prompt(tokenizer, prompt, args.prompt_mode)
+        wm_text = watermark.generate_watermarked_text(gen_prompt)
+        wm_text = strip_prompt(wm_text, gen_prompt, tokenizer=tokenizer)
         detect = watermark.detect_watermark(wm_text)
 
         tok_entropy, n_tokens = _token_entropy(tokenizer, wm_text)
@@ -106,6 +107,7 @@ def run_mechanism(args: argparse.Namespace) -> dict:
         "dataset": args.dataset,
         "model": args.model,
         "max_samples": args.max_samples,
+        "prompt_mode": args.prompt_mode,
         "samples": rows,
         "notes": (
             "token_entropy is empirical entropy over generated token ids (not logit entropy). "

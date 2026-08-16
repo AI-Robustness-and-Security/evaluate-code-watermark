@@ -168,6 +168,7 @@ def run_quality(args: argparse.Namespace) -> dict:
         config_path=args.config_path,
         temperature=args.temperature,
         dtype=resolve_dtype_name(args.dtype, args.device),
+        prompt_mode=args.prompt_mode,
     )
     gens_path = build_cache_path(
         args.output_dir,
@@ -176,6 +177,7 @@ def run_quality(args: argparse.Namespace) -> dict:
         args.model,
         args.n_samples,
         args.generations_path,
+        prompt_mode=args.prompt_mode,
     )
 
     payload: Dict[str, Any] = {
@@ -190,6 +192,7 @@ def run_quality(args: argparse.Namespace) -> dict:
         "generations_path": str(gens_path),
         "temperature": args.temperature,
         "seed": args.seed,
+        "prompt_mode": args.prompt_mode,
     }
 
     if args.dataset in CODE_EVAL_DATASETS:

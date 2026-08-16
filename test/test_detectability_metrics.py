@@ -185,5 +185,51 @@ class TestThresholdMode(unittest.TestCase):
         self.assertIn("threshold", m)
 
 
+class TestDetectabilityJsonFilename(unittest.TestCase):
+    def test_includes_model_slug(self):
+        from argparse import Namespace
+        from experiments.run_detectability import detectability_json_filename
+
+        args = Namespace(
+            algorithm="SynthID",
+            dataset="humaneval",
+            model="Qwen/Qwen2.5-Coder-7B-Instruct",
+            attack="none",
+            detector="native",
+            gof_test="kuiper",
+            threshold_mode="fixed",
+            rule="best",
+            target_fpr=0.01,
+            prompt_mode="completion",
+        )
+        name = detectability_json_filename(args, {"threshold": 0.52})
+        self.assertEqual(
+            name,
+            "SynthID_humaneval_Qwen2.5-Coder-7B-Instruct_none_native_fixed0.52.json",
+        )
+
+    def test_instruct_suffix_and_hf_id(self):
+        from argparse import Namespace
+        from experiments.run_detectability import detectability_json_filename
+
+        args = Namespace(
+            algorithm="KGW",
+            dataset="humaneval",
+            model="bigcode/starcoder2-7b",
+            attack="none",
+            detector="native",
+            gof_test="kuiper",
+            threshold_mode="dynamic",
+            rule="target_fpr",
+            target_fpr=0.01,
+            prompt_mode="instruct",
+        )
+        name = detectability_json_filename(args, {})
+        self.assertEqual(
+            name,
+            "KGW_humaneval_starcoder2-7b_none_native_target_fpr0.01_instruct.json",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

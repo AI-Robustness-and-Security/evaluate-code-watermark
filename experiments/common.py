@@ -106,6 +106,18 @@ def add_shared_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         action="store_true",
         help="Disable MBPP 3-shot InCoder prompts (code-watermark default is few-shot).",
     )
+    parser.add_argument(
+        "--prompt_mode",
+        type=str,
+        default="completion",
+        choices=["completion", "instruct"],
+        help=(
+            "How to feed the dataset prompt to generate. "
+            "'completion' uses the raw task prefix (StarCoder-style fill-in). "
+            "'instruct' wraps it with the tokenizer chat template "
+            "(user turn, add_generation_prompt=True) for chat/instruct models."
+        ),
+    )
     # Multi-sample / Pass@k / shared cache
     parser.add_argument(
         "--n_samples",

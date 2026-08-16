@@ -54,6 +54,7 @@ from experiments.common import (
     write_json,
 )
 from evaluation.tools.code_completion import (
+    format_generation_prompt,
     stop_words_for,
     watermark_code_stopping,
 )
@@ -62,6 +63,7 @@ from experiments.generation_cache import (
     build_cache_path,
     finalize_completion,
     model_slug,
+    prompt_mode_filename_suffix,
     save_generations,
 )
 from experiments.run_detectability import (
@@ -71,8 +73,8 @@ from experiments.run_detectability import (
     add_threshold_args,
     build_attack_editors,
     compute_detectability_metrics,
+    detectability_json_filename,
     maybe_wrap_gof,
-    metrics_output_tag,
     resolve_reverse,
     set_seed,
 )
@@ -129,9 +131,10 @@ def _sample_indices(n_samples: int, detect_sample_index: Optional[int]) -> List[
 
 
 def _ckpt_path(args: argparse.Namespace) -> Path:
+    suffix = prompt_mode_filename_suffix(args.prompt_mode)
     name = (
         f"{args.algorithm}_{args.dataset}_{model_slug(args.model)}"
-        f"_n{args.n_samples}_m{args.max_samples}.jsonl"
+        f"_n{args.n_samples}_m{args.max_samples}{suffix}.jsonl"
     )
     return ensure_output_dir(f"{args.output_dir}/detect_ckpt") / name
 
@@ -177,6 +180,7 @@ def _build_generations_payload(
             "config_path": args.config_path,
             "temperature": args.temperature,
             "dtype": resolve_dtype_name(args.dtype, args.device),
+            "prompt_mode": args.prompt_mode,
             "completion_editors": list(CACHE_COMPLETION_EDITORS),
             "stop_words": stop_words_for(args.dataset),
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -227,6 +231,7 @@ def run(args: argparse.Namespace) -> dict:
         args.model,
         args.n_samples,
         args.generations_path,
+        prompt_mode=args.prompt_mode,
     )
 
     watermark = None
@@ -242,9 +247,11 @@ def run(args: argparse.Namespace) -> dict:
         detect_watermark = maybe_wrap_gof(watermark, args)
         attack_editors = build_attack_editors(args.attack, args.deletion_ratio)
 
+        tokenizer = transformers_config.tokenizer
         t0 = time.time()
         for n, (kind, i, j) in enumerate(todo, 1):
             prompt = dataset.get_prompt(i)
+            gen_prompt = format_generation_prompt(tokenizer, prompt, args.prompt_mode)
             # Pin RNG per unit so resume matches an uninterrupted run.
             torch.manual_seed(_unit_seed(args.seed_base, kind, i, j, args.n_samples))
             if torch.cuda.is_available():
@@ -252,12 +259,14 @@ def run(args: argparse.Namespace) -> dict:
                     _unit_seed(args.seed_base, kind, i, j, args.n_samples)
                 )
 
-            with watermark_code_stopping(watermark, prompt, args.dataset):
+            with watermark_code_stopping(watermark, gen_prompt, args.dataset):
                 if kind == WATERMARKED:
-                    raw = watermark.generate_watermarked_text(prompt)
+                    raw = watermark.generate_watermarked_text(gen_prompt)
                 else:
-                    raw = watermark.generate_unwatermarked_text(prompt)
-            text = finalize_completion(raw, prompt, args.dataset)
+                    raw = watermark.generate_unwatermarked_text(gen_prompt)
+            text = finalize_completion(
+                raw, gen_prompt, args.dataset, tokenizer=tokenizer
+            )
             scored = _score_texts(detect_watermark, [text], attack_editors, prompt)
             if not scored:
                 record = {
@@ -353,6 +362,7 @@ def run(args: argparse.Namespace) -> dict:
         "detect_sample_index": args.detect_sample_index,
         "force_regenerate": args.force_regenerate,
         "generations_path": str(gens_path),
+        "prompt_mode": args.prompt_mode,
         "checkpoint_path": str(ckpt_path),
         "lower_score_is_watermarked": reverse,
         "threshold_mode": args.threshold_mode,
@@ -372,12 +382,7 @@ def run(args: argparse.Namespace) -> dict:
     }
 
     out_dir = ensure_output_dir(f"{args.output_dir}/detectability/{mode}")
-    det_tag = args.detector if args.detector == "native" else f"gof-{args.gof_test}"
-    rule_tag = metrics_output_tag(args, metrics)
-    out_path = (
-        out_dir
-        / f"{args.algorithm}_{args.dataset}_{args.attack}_{det_tag}_{rule_tag}.json"
-    )
+    out_path = out_dir / detectability_json_filename(args, metrics)
     write_json(out_path, payload)
     print(f"Wrote {out_path}")
     print(metrics)

@@ -65,6 +65,7 @@ def run_generate(args: argparse.Namespace) -> dict:
         config_path=args.config_path,
         temperature=args.temperature,
         dtype=resolve_dtype_name(args.dtype, args.device),
+        prompt_mode=args.prompt_mode,
     )
     path = build_cache_path(
         args.output_dir,
@@ -73,6 +74,7 @@ def run_generate(args: argparse.Namespace) -> dict:
         args.model,
         args.n_samples,
         args.generations_path,
+        prompt_mode=args.prompt_mode,
     )
     print(
         f"Cache ready: {path} "

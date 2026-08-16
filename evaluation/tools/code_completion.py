@@ -11,6 +11,10 @@ from typing import Iterable, List, Optional, Sequence
 
 from transformers import StoppingCriteria, StoppingCriteriaList
 
+PROMPT_MODE_COMPLETION = "completion"
+PROMPT_MODE_INSTRUCT = "instruct"
+PROMPT_MODES = (PROMPT_MODE_COMPLETION, PROMPT_MODE_INSTRUCT)
+
 # Exact lists from code-watermark lm_eval/tasks/{humaneval,mbpp}.py
 HUMANEVAL_STOP_WORDS = [
     "\nclass",
@@ -58,6 +62,49 @@ def normalize_dataset_name(dataset_name: str) -> str:
 def stop_words_for(dataset_name: str) -> List[str]:
     """Return stop strings for the dataset, or [] if unknown."""
     return list(_DATASET_STOP_WORDS.get(normalize_dataset_name(dataset_name), []))
+
+
+def format_generation_prompt(tokenizer, prompt: str, prompt_mode: str = PROMPT_MODE_COMPLETION) -> str:
+    """Prepare the string passed to ``generate_*_text``.
+
+    ``completion``: dataset prompt as-is (StarCoder-style fill-in).
+    ``instruct``: tokenizer chat template, dataset prompt as the user turn,
+    ``add_generation_prompt=True``. Applied once here so watermark methods
+    stay mode-agnostic.
+    """
+    mode = (prompt_mode or PROMPT_MODE_COMPLETION).strip().lower()
+    if mode == PROMPT_MODE_COMPLETION:
+        return prompt
+    if mode != PROMPT_MODE_INSTRUCT:
+        raise ValueError(
+            f"Unknown prompt_mode={prompt_mode!r}; use one of {PROMPT_MODES}"
+        )
+    if tokenizer is None:
+        raise ValueError("instruct prompt_mode requires a tokenizer")
+    if not getattr(tokenizer, "chat_template", None):
+        raise ValueError(
+            "Tokenizer has no chat_template; use --prompt_mode completion "
+            "or a chat/instruct model."
+        )
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": prompt}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+
+
+def decoded_prompt_prefix(tokenizer, prompt: str) -> str:
+    """How ``generate()`` decodes the prompt after ``skip_special_tokens=True``.
+
+    Chat templates put special tokens in the string; MarkLLM generate then
+    drops them, so TruncateTask must strip this decoded prefix, not the
+    raw template string.
+    """
+    encoded = tokenizer(prompt, add_special_tokens=True)
+    ids = encoded["input_ids"]
+    if ids and isinstance(ids[0], (list, tuple)):
+        ids = ids[0]
+    return tokenizer.decode(ids, skip_special_tokens=True)
 
 
 def stop_at_stop_token(completion: str, stop_words: Sequence[str]) -> str:

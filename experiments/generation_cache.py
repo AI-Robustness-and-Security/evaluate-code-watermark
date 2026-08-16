@@ -14,6 +14,9 @@ from typing import Any, Dict, List, Optional
 from tqdm import tqdm
 
 from evaluation.tools.code_completion import (
+    PROMPT_MODE_COMPLETION,
+    decoded_prompt_prefix,
+    format_generation_prompt,
     postprocess_completion,
     stop_words_for,
     watermark_code_stopping,
@@ -35,6 +38,14 @@ def model_slug(model_name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", slug)
 
 
+def prompt_mode_filename_suffix(prompt_mode: str) -> str:
+    """Empty for completion (legacy cache names); ``_instruct`` otherwise."""
+    mode = (prompt_mode or PROMPT_MODE_COMPLETION).strip().lower()
+    if mode == PROMPT_MODE_COMPLETION:
+        return ""
+    return f"_{mode}"
+
+
 def build_cache_path(
     output_dir: str | Path,
     algorithm: str,
@@ -42,11 +53,13 @@ def build_cache_path(
     model: str,
     n_samples: int,
     generations_path: Optional[str] = None,
+    prompt_mode: str = PROMPT_MODE_COMPLETION,
 ) -> Path:
     if generations_path:
         return Path(generations_path)
     root = ensure_output_dir(Path(output_dir) / "generations")
-    return root / f"{algorithm}_{dataset}_{model_slug(model)}_n{n_samples}.json"
+    suffix = prompt_mode_filename_suffix(prompt_mode)
+    return root / f"{algorithm}_{dataset}_{model_slug(model)}_n{n_samples}{suffix}.json"
 
 
 def load_generations(path: str | Path) -> Dict[str, Any]:
@@ -61,14 +74,34 @@ def save_generations(path: str | Path, payload: Dict[str, Any]) -> Path:
     return write_json(path, payload)
 
 
-def strip_prompt(text: str, prompt: str) -> str:
-    """Strip the generation prompt (same as TruncateTaskTextEditor)."""
+def strip_prompt(text: str, prompt: str, tokenizer=None) -> str:
+    """Strip the generation prompt (same as TruncateTaskTextEditor).
+
+    When ``tokenizer`` is given, also try the ``skip_special_tokens`` decoding
+    of ``prompt`` — instruct chat templates encode special tokens that
+    ``generate()`` then drops.
+    """
+    if text.startswith(prompt):
+        return text[len(prompt) :]
+    if tokenizer is not None:
+        decoded = decoded_prompt_prefix(tokenizer, prompt)
+        if decoded and text.startswith(decoded):
+            return text[len(decoded) :]
+        if decoded:
+            return TruncateTaskTextEditor().edit(text, decoded)
     return TruncateTaskTextEditor().edit(text, prompt)
 
 
-def finalize_completion(raw_text: str, prompt: str, dataset_name: str) -> str:
+def finalize_completion(
+    raw_text: str,
+    prompt: str,
+    dataset_name: str,
+    tokenizer=None,
+) -> str:
     """Strip prompt, then truncate at dataset stop words (code-watermark)."""
-    return postprocess_completion(strip_prompt(raw_text, prompt), dataset_name)
+    return postprocess_completion(
+        strip_prompt(raw_text, prompt, tokenizer=tokenizer), dataset_name
+    )
 
 
 def generate_samples_for_dataset(
@@ -77,30 +110,38 @@ def generate_samples_for_dataset(
     n_samples: int,
     dataset_name: str,
     show_progress: bool = True,
+    prompt_mode: str = PROMPT_MODE_COMPLETION,
 ) -> List[Dict[str, Any]]:
     """
     Generate n_samples watermarked and unwatermarked completions per prompt.
 
     Uses HF StoppingCriteria when the watermark path calls ``generate``, then
     stores TruncateTask + dataset-stop-truncated completions for detect/Pass@k.
+    Cache ``prompt`` is always the raw dataset prompt (for Pass@k).
     """
+    tokenizer = getattr(getattr(watermark, "config", None), "generation_tokenizer", None)
     tasks: List[Dict[str, Any]] = []
     indices = range(dataset.prompt_nums)
     bar = tqdm(indices, desc="Generating", leave=True) if show_progress else indices
 
     for i in bar:
         prompt = dataset.get_prompt(i)
+        gen_prompt = format_generation_prompt(tokenizer, prompt, prompt_mode)
         reference = dataset.get_reference(i)
         task_id = reference.get("task_id", i)
 
         wm_list: List[str] = []
         unwm_list: List[str] = []
         for _ in range(n_samples):
-            with watermark_code_stopping(watermark, prompt, dataset_name):
-                wm_raw = watermark.generate_watermarked_text(prompt)
-                unwm_raw = watermark.generate_unwatermarked_text(prompt)
-            wm_list.append(finalize_completion(wm_raw, prompt, dataset_name))
-            unwm_list.append(finalize_completion(unwm_raw, prompt, dataset_name))
+            with watermark_code_stopping(watermark, gen_prompt, dataset_name):
+                wm_raw = watermark.generate_watermarked_text(gen_prompt)
+                unwm_raw = watermark.generate_unwatermarked_text(gen_prompt)
+            wm_list.append(
+                finalize_completion(wm_raw, gen_prompt, dataset_name, tokenizer=tokenizer)
+            )
+            unwm_list.append(
+                finalize_completion(unwm_raw, gen_prompt, dataset_name, tokenizer=tokenizer)
+            )
 
         tasks.append(
             {
@@ -131,6 +172,7 @@ def generate_or_load(
     config_path: Optional[str] = None,
     temperature: Optional[float] = None,
     dtype: Optional[str] = None,
+    prompt_mode: str = PROMPT_MODE_COMPLETION,
     show_progress: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -139,7 +181,13 @@ def generate_or_load(
     If force_regenerate or cache missing / reuse disabled, generate and save.
     """
     path = build_cache_path(
-        output_dir, algorithm, dataset_name, model, n_samples, generations_path
+        output_dir,
+        algorithm,
+        dataset_name,
+        model,
+        n_samples,
+        generations_path,
+        prompt_mode=prompt_mode,
     )
 
     if reuse_generations and not force_regenerate and path.is_file():
@@ -157,16 +205,22 @@ def generate_or_load(
             raise ValueError(
                 f"Cache dataset={meta.get('dataset')} != requested {dataset_name}: {path}"
             )
+        cached_mode = meta.get("prompt_mode", PROMPT_MODE_COMPLETION)
+        if cached_mode != prompt_mode:
+            raise ValueError(
+                f"Cache prompt_mode={cached_mode!r} != requested {prompt_mode!r}: {path}"
+            )
         print(f"Reusing generations from {path}")
         return cache
 
-    print(f"Generating n_samples={n_samples} → {path}")
+    print(f"Generating n_samples={n_samples} prompt_mode={prompt_mode} → {path}")
     tasks = generate_samples_for_dataset(
         watermark,
         dataset,
         n_samples=n_samples,
         dataset_name=dataset_name,
         show_progress=show_progress,
+        prompt_mode=prompt_mode,
     )
     payload = {
         "meta": {
@@ -179,6 +233,7 @@ def generate_or_load(
             "config_path": config_path,
             "temperature": temperature,
             "dtype": dtype,
+            "prompt_mode": prompt_mode,
             "completion_editors": list(CACHE_COMPLETION_EDITORS),
             "stop_words": stop_words_for(dataset_name),
             "created_at": datetime.now(timezone.utc).isoformat(),

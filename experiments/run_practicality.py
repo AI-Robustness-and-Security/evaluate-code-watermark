@@ -24,6 +24,7 @@ import argparse
 import statistics
 import time
 
+from evaluation.tools.code_completion import format_generation_prompt
 from experiments.common import (
     ALGORITHM_NAMES,
     add_shared_args,
@@ -69,14 +70,16 @@ def time_algorithm(args: argparse.Namespace, algorithm: str) -> dict:
         dtype=args.dtype,
     )
     watermark = load_watermark(algorithm, transformers_config, args.config_path)
+    tokenizer = transformers_config.tokenizer
 
     gen_times = []
     detect_times = []
     for i in range(dataset.prompt_nums):
         prompt = dataset.get_prompt(i)
+        gen_prompt = format_generation_prompt(tokenizer, prompt, args.prompt_mode)
 
         t0 = time.perf_counter()
-        text = watermark.generate_watermarked_text(prompt)
+        text = watermark.generate_watermarked_text(gen_prompt)
         gen_times.append(time.perf_counter() - t0)
 
         t1 = time.perf_counter()
