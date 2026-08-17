@@ -133,7 +133,7 @@ same convention as OpenAI HumanEval / `code-watermark`. After the stop
 cut, HumanEval also drops the next column-0 line once an indented body
 has started (`truncate_at_dedent`). MBPP uses a different list
 (`\nclass`, `\nassert`, `\n"""`, `\nprint`, `\nif`, `\n<|/`) and a regex
-split. DS-1000 stops at `</code>` / `# SOLUTION END` after dropping `BEGIN SOLUTION` markers. HumanEvalPack C++/Java/JS use brace-based `remove_last_block` (no Python `\ndef` stops).
+split. DS-1000 stops at `</code>` / `# SOLUTION END` after dropping `BEGIN SOLUTION` markers. HumanEvalPack C++/Java/JS use brace-based `remove_last_block` (no Python `\ndef` stops). Java also strips `public static void main` / `public class Main` (demo harness; gold is method body + class closer only).
 
 The shared cache stores **prompt-stripped, stop-truncated completions**.
 RQ1 and RQ2 then concatenate differently (`assemble_program` in
@@ -390,7 +390,7 @@ JSONL, the DS-1000 zip/tree, or rebuilt Cython `levenshtein.c`.
 
 | File | Role |
 |---|---|
-| `evaluation/tools/code_completion.py` | HumanEval/MBPP stop lists, HEP `remove_last_block`, DS-1000 SOLUTION prefix/stops, chat-template `format_generation_prompt` |
+| `evaluation/tools/code_completion.py` | HumanEval/MBPP stop lists, HEP `remove_last_block`, Java `main`/`Main` strip, DS-1000 SOLUTION prefix/stops, chat-template `format_generation_prompt` |
 | `evaluation/tools/humanevalpack_eval.py` | OctoPack language map, cpp/java program tweaks, timeouts/workers |
 | `evaluation/tools/ds1000_harness.py` | HKUNLP zip download + completion-mode problem load |
 | `scripts/postprocess_generations_cache.py` | Offline stop-truncate an existing `outputs/generations/` JSON (avoid regenerating) |

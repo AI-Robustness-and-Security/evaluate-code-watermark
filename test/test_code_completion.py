@@ -118,6 +118,45 @@ class TestCodeCompletion(unittest.TestCase):
         self.assertNotIn("public static void main", out)
         self.assertTrue(out.rstrip().endswith("}"))
 
+    def test_java_strips_main_when_class_already_closes(self):
+        # KGW/SynthID watermarked pattern: demo main between method and class.
+        body = (
+            "        return false;\n"
+            "    }\n"
+            "\n"
+            "    public static void main(String[] args) {\n"
+            "        System.out.println(hasCloseElements(list, 0.3));\n"
+            "    }\n"
+            "}"
+        )
+        out = postprocess_completion(body, "humanevalpack", language="java")
+        self.assertNotIn("public static void main", out)
+        self.assertNotIn("System.out.println", out)
+        self.assertIn("return false", out)
+        self.assertTrue(out.rstrip().endswith("}"))
+        self.assertEqual(out.rstrip(), "        return false;\n    }\n}")
+
+    def test_java_strips_public_class_main(self):
+        body = (
+            "        return 0.5;\n"
+            "    }\n"
+            "\n"
+            "public class Main {\n"
+            "    public static void main(String[] args) {}\n"
+            "}\n"
+        )
+        out = remove_last_block(body, "java")
+        self.assertNotIn("public class Main", out)
+        self.assertNotIn("public static void main", out)
+        self.assertEqual(out.rstrip(), "        return 0.5;\n    }\n}")
+
+    def test_java_stop_words_include_harness(self):
+        stops = stop_words_for("humanevalpack", language="java")
+        self.assertIn("public static void main", stops)
+        self.assertIn("public class Main", stops)
+        self.assertEqual(stop_words_for("humanevalpack", language="cpp"), [])
+        self.assertEqual(stop_words_for("humanevalpack", language="js"), [])
+
     def test_ds1000_strips_prefix_and_stop(self):
         body = (
             "BEGIN SOLUTION\n<code>\n"

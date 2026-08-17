@@ -54,13 +54,19 @@ DS1000_SOLUTION_PREFIXES = [
     "# SOLUTION START",
 ]
 
-# code-watermark LANGUAGE_TO_STOP_WORDS (CodeGeeX / MultiPL-E). cpp/java/js
-# have no string stops; truncation is brace-based remove_last_block.
+# code-watermark LANGUAGE_TO_STOP_WORDS (CodeGeeX / MultiPL-E). cpp/js have
+# no string stops; truncation is brace-based remove_last_block. Java also
+# stops at a demo harness: gold is method body + class closer only; tests
+# live in a separate ``public class Main``.
 HUMANEVALPACK_LANGUAGES = ("cpp", "java", "js")
+JAVA_HARNESS_STOPS = [
+    "public static void main",
+    "public class Main",
+]
 HUMANEVALPACK_STOP_WORDS = {
     "python": list(HUMANEVAL_STOP_WORDS),
     "cpp": [],
-    "java": [],
+    "java": list(JAVA_HARNESS_STOPS),
     "js": [],
 }
 
@@ -168,11 +174,30 @@ def strip_ds1000_solution_prefix(completion: str) -> str:
     return text
 
 
+def _strip_java_harness(code: str) -> str:
+    """Drop a generated ``main`` / ``public class Main`` (not part of gold)."""
+    cut = len(code)
+    for stop in JAVA_HARNESS_STOPS:
+        idx = code.find(stop)
+        if idx != -1 and idx < cut:
+            cut = idx
+    return code[:cut].rstrip()
+
+
+def _java_remaining_brackets(code: str) -> int:
+    """Open braces still owed, given the prompt already opened class + method."""
+    return 2 + code.count("{") - code.count("}")
+
+
 def remove_last_block(code: str, language: str, stop_words: Optional[Sequence[str]] = None) -> str:
     """Truncate at stop strings, then the first closed ``{…}`` chain.
 
     Adapted from code-watermark ``HumanEvalPackGenerative.remove_last_block``
     (CodeGeeX). Java starts with ``open_brackets=2`` (class + method).
+    Unlike CodeGeeX, Java always strips ``public static void main`` /
+    ``public class Main`` *before* brace matching, including when the class
+    closer is present — otherwise a demo ``main`` between the method and
+    class closers is kept and can fail OctoPack compile.
     """
     text = code
     for w in stop_words or []:
@@ -190,6 +215,9 @@ def remove_last_block(code: str, language: str, stop_words: Optional[Sequence[st
     if lang not in ("java", "js", "go", "cpp", "rust"):
         return text
 
+    if lang == "java":
+        text = _strip_java_harness(text)
+
     open_brackets = 2 if lang == "java" else 1
     cut = False
     for i, ch in enumerate(text):
@@ -203,13 +231,15 @@ def remove_last_block(code: str, language: str, stop_words: Optional[Sequence[st
             break
     if not cut:
         if lang == "java":
-            main_pos = text.find("public static void main")
-            if main_pos != -1:
-                text = text[:main_pos] + "}"
-            if "}" in text:
+            remaining = _java_remaining_brackets(text)
+            if remaining == 1:
+                text = text.rstrip() + "\n}"
+            elif "}" in text:
                 text = text[: text.rfind("}")] + "}"
-            if text.count("{") - 1 == text.count("}"):
-                text += "\n}"
+                if _java_remaining_brackets(text) == 1:
+                    text = text.rstrip() + "\n}"
+            else:
+                text = text.rstrip() + "\n    }"
         elif "}" in text:
             text = text[: text.rfind("}")] + "}"
     return text
@@ -251,7 +281,9 @@ def postprocess_completion(
     HumanEval (code-watermark): ``_stop_at_stop_token``, then drop column-0
     tail after an indented body.
     MBPP (code-watermark): ``first_block`` via stop-word regex split.
-    HumanEvalPack cpp/java/js: empty string stops, then ``remove_last_block``.
+    HumanEvalPack cpp/java/js: brace-based ``remove_last_block``. Java also
+    strips ``public static void main`` / ``public class Main`` (demo harness;
+    gold is method + class closer only).
     DS-1000: drop SOLUTION prefixes, then split on ``</code>`` / ``# SOLUTION END``.
     Other datasets: return completion unchanged.
     """
@@ -268,7 +300,7 @@ def postprocess_completion(
         lang = (language or "").strip().lower()
         text = stop_at_stop_token(completion, stops) if stops else completion
         if lang in HUMANEVALPACK_LANGUAGES or lang in ("go", "rust"):
-            return remove_last_block(text, lang, stop_words=())
+            return remove_last_block(text, lang, stop_words=stops)
         if lang == "python":
             return truncate_at_dedent(text)
         return text
