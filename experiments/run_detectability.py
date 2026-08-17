@@ -59,6 +59,7 @@ from experiments.common import (
 )
 from experiments.generation_cache import (
     build_cache_path,
+    dataset_filename_slug,
     generate_or_load,
     model_slug,
     prompt_mode_filename_suffix,
@@ -182,12 +183,17 @@ def metrics_output_tag(args: argparse.Namespace, metrics: dict) -> str:
 
 
 def detectability_json_filename(args: argparse.Namespace, metrics: dict) -> str:
-    """Match generation-cache naming: include model (and instruct suffix)."""
+    """Match generation-cache naming: include model, language/library, instruct suffix."""
     det_tag = args.detector if args.detector == "native" else f"gof-{args.gof_test}"
     rule_tag = metrics_output_tag(args, metrics)
     suffix = prompt_mode_filename_suffix(getattr(args, "prompt_mode", "completion"))
+    slug = dataset_filename_slug(
+        args.dataset,
+        language=getattr(args, "language", None),
+        library=getattr(args, "library", None),
+    )
     return (
-        f"{args.algorithm}_{args.dataset}_{model_slug(args.model)}"
+        f"{args.algorithm}_{slug}_{model_slug(args.model)}"
         f"_{args.attack}_{det_tag}_{rule_tag}{suffix}.json"
     )
 
@@ -330,6 +336,8 @@ def run_detectability(args: argparse.Namespace) -> dict:
         temperature=args.temperature,
         dtype=resolve_dtype_name(args.dtype, args.device),
         prompt_mode=args.prompt_mode,
+        language=args.language,
+        library=args.library,
     )
     gens_path = build_cache_path(
         args.output_dir,
@@ -339,6 +347,8 @@ def run_detectability(args: argparse.Namespace) -> dict:
         args.n_samples,
         args.generations_path,
         prompt_mode=args.prompt_mode,
+        language=args.language,
+        library=args.library,
     )
 
     detect_watermark = maybe_wrap_gof(watermark, args)
@@ -399,6 +409,8 @@ def run_detectability(args: argparse.Namespace) -> dict:
         "force_regenerate": args.force_regenerate,
         "generations_path": str(gens_path),
         "prompt_mode": args.prompt_mode,
+        "language": args.language,
+        "library": args.library,
         "lower_score_is_watermarked": reverse,
         "threshold_mode": args.threshold_mode,
         "n_considered": n_considered,

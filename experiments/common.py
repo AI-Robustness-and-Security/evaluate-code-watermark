@@ -82,8 +82,18 @@ def add_shared_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default="outputs",
         help="Root directory for JSON/CSV experiment outputs.",
     )
-    parser.add_argument("--language", type=str, default=None, help="HumanEvalPack language filter.")
-    parser.add_argument("--library", type=str, default=None, help="DS-1000 library filter.")
+    parser.add_argument(
+        "--language",
+        type=str,
+        default=None,
+        help="Required for HumanEvalPack: cpp, java, or js.",
+    )
+    parser.add_argument(
+        "--library",
+        type=str,
+        default=None,
+        help="Optional DS-1000 library filter (numpy, pandas, …). Default: all.",
+    )
     parser.add_argument(
         "--from_huggingface",
         action="store_true",

@@ -110,11 +110,29 @@ GOLDEN_MBPP_493 = {
 }
 
 GOLDEN_HUMANEVALPACK = {
-    "task_id": "Python/0",
-    "language": "python",
-    "instruction": "Write a Python function that adds two numbers.",
-    "prompt": "def add(a, b):\n    \"\"\"Add two numbers.\"\"\"\n",
-    "test": "\ndef check(candidate):\n    assert candidate(1, 2) == 3\n",
+    "task_id": "CPP/0",
+    "language": "cpp",
+    "instruction": "Write a C++ function that adds two numbers.",
+    "prompt": "int add(int a, int b) {\n",
+    "test": "\nint main() {\n    assert(add(1, 2) == 3);\n}\n",
+    "entry_point": "add",
+}
+
+GOLDEN_HUMANEVALPACK_JAVA = {
+    "task_id": "Java/0",
+    "language": "java",
+    "instruction": "Write a Java method that adds two numbers.",
+    "prompt": "class Solution {\n    public int add(int a, int b) {\n",
+    "test": "\n    public static void main(String[] args) {}\n}\n",
+    "entry_point": "add",
+}
+
+GOLDEN_HUMANEVALPACK_JS = {
+    "task_id": "JavaScript/0",
+    "language": "js",
+    "instruction": "Write a JavaScript function that adds two numbers.",
+    "prompt": "function add(a, b) {\n",
+    "test": "\nconst assert = require('assert');\nassert.equal(add(1, 2), 3);\n",
     "entry_point": "add",
 }
 

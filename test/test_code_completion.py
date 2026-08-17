@@ -8,11 +8,13 @@ from evaluation.tools.code_completion import (
     first_block,
     format_generation_prompt,
     postprocess_completion,
+    remove_last_block,
     stop_at_stop_token,
     stop_words_for,
 )
 from experiments.generation_cache import (
     build_cache_path,
+    dataset_filename_slug,
     prompt_mode_filename_suffix,
     strip_prompt,
 )
@@ -83,7 +85,70 @@ class TestCodeCompletion(unittest.TestCase):
 
     def test_unknown_dataset_passthrough(self):
         text = "keep me\ndef other():\n    pass\n"
-        self.assertEqual(postprocess_completion(text, "ds1000"), text)
+        self.assertEqual(postprocess_completion(text, "otherbench"), text)
+
+    def test_humanevalpack_cpp_does_not_use_python_stops(self):
+        body = (
+            "    int x = 1;\n"
+            "#include <vector>\n"
+            "    return x;\n"
+            "}\n"
+            "int extra() { return 0; }\n"
+        )
+        out = postprocess_completion(body, "humanevalpack", language="cpp")
+        self.assertIn("#include", out)
+        self.assertNotIn("int extra", out)
+
+    def test_remove_last_block_cpp_closes_function(self):
+        body = "    return a + b;\n}\nint unused() { return 0; }\n"
+        out = remove_last_block(body, "cpp")
+        self.assertEqual(out, "    return a + b;\n}")
+        self.assertNotIn("unused", out)
+
+    def test_remove_last_block_java_class_and_method(self):
+        # open_brackets starts at 2 (class + method); two closers finish the unit.
+        body = "        return a + b;\n    }\n}\nclass Extra {}\n"
+        out = remove_last_block(body, "java")
+        self.assertIn("return a + b", out)
+        self.assertNotIn("class Extra", out)
+
+    def test_remove_last_block_java_main_fallback(self):
+        body = "        return 1;\n    public static void main(String[] args) {}\n"
+        out = remove_last_block(body, "java")
+        self.assertNotIn("public static void main", out)
+        self.assertTrue(out.rstrip().endswith("}"))
+
+    def test_ds1000_strips_prefix_and_stop(self):
+        body = (
+            "BEGIN SOLUTION\n<code>\n"
+            "ans = 1\n"
+            "</code>\n"
+            "print('nope')\n"
+        )
+        out = postprocess_completion(body, "ds1000")
+        self.assertEqual(out, "ans = 1")
+        self.assertNotIn("print", out)
+
+    def test_cache_slug_includes_language_and_library(self):
+        self.assertEqual(
+            dataset_filename_slug("humanevalpack", language="cpp"),
+            "humanevalpack-cpp",
+        )
+        self.assertEqual(
+            dataset_filename_slug("ds1000", library="numpy"),
+            "ds1000-numpy",
+        )
+        path = build_cache_path(
+            "outputs",
+            "SynthID",
+            "humanevalpack",
+            "starcoder2-7b",
+            20,
+            language="cpp",
+        )
+        self.assertTrue(
+            str(path).endswith("SynthID_humanevalpack-cpp_starcoder2-7b_n20.json")
+        )
 
 
 class _FakeChatTokenizer:

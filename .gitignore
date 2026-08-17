@@ -36,6 +36,14 @@ outputs/**/*.csv
 outputs/**/*.png
 !outputs/**/.gitkeep
 
+# Downloaded HumanEvalPack / DS-1000 corpora (do not commit)
+dataset/humanevalpack/*.jsonl
+dataset/ds1000/ds1000_data/
+dataset/ds1000/ds1000.py
+dataset/ds1000/__init__.py
+dataset/ds1000/*.zip
+dataset/ds1000/__pycache__/
+
 # OS
 .DS_Store
 Thumbs.db

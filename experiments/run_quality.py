@@ -15,9 +15,11 @@
 """
 RQ1: code quality via unbiased Pass@k (Chen et al.).
 
-Uses a shared generation cache with RQ2. Primary metric backend:
-HuggingFace evaluate.load("code_eval") for HumanEval / MBPP.
-Requires HF_ALLOW_CODE_EVAL=1.
+Uses a shared generation cache with RQ2.
+  humaneval / mbpp     — HuggingFace evaluate.load("code_eval")
+  humanevalpack        — Muennighoff/code_eval_octopack (cpp / java / js)
+  ds1000               — HKUNLP problem.test + Chen estimator
+Requires HF_ALLOW_CODE_EVAL=1 for the evaluate metrics.
 """
 
 from __future__ import annotations
@@ -25,17 +27,24 @@ from __future__ import annotations
 import argparse
 import os
 import random
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
 
 from evaluation.tools.code_completion import postprocess_completion
-from evaluation.tools.pass_at_k import (
-    code_eval_reference_string,
-    full_program_from_completion,
+from evaluation.tools.humanevalpack_eval import (
+    LANGUAGE_TO_NUM_WORKERS,
+    LANGUAGE_TO_TIMEOUT,
+    octopack_language,
+    prepare_octopack_predictions,
 )
-from evaluation.tools.text_quality_analyzer import PassOrNotJudger
+from evaluation.tools.pass_at_k import (
+    assemble_program,
+    code_eval_reference_string,
+    mean_pass_at_ks,
+)
+from evaluation.tools.text_quality_analyzer import DS1000Judger, PassOrNotJudger
 from experiments.common import (
     add_shared_args,
     chdir_project_root,
@@ -46,9 +55,17 @@ from experiments.common import (
     resolve_dtype_name,
     write_json,
 )
-from experiments.generation_cache import build_cache_path, generate_or_load
+from experiments.generation_cache import (
+    build_cache_path,
+    dataset_filename_slug,
+    model_slug,
+    generate_or_load,
+)
 
 CODE_EVAL_DATASETS = {"humaneval", "mbpp"}
+OCTOPACK_DATASETS = {"humanevalpack"}
+DS1000_DATASETS = {"ds1000"}
+QUALITY_DATASETS = CODE_EVAL_DATASETS | OCTOPACK_DATASETS | DS1000_DATASETS
 
 
 def set_seed(seed: int) -> None:
@@ -59,32 +76,47 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _quality_postprocess(completion: str, dataset_name: str) -> str:
+def _quality_postprocess(
+    completion: str, dataset_name: str, language: Optional[str] = None
+) -> str:
     """Ensure dataset stop truncation (idempotent if cache already postprocessed)."""
-    return postprocess_completion(completion, dataset_name)
+    return postprocess_completion(completion, dataset_name, language=language)
 
 
-def _predictions_and_references(cache: Dict[str, Any], which: str) -> tuple[List[List[str]], List[str]]:
-    """Build code_eval predictions (full programs) and reference strings."""
+def _assembled_predictions(
+    cache: Dict[str, Any], which: str
+) -> tuple[List[List[str]], List[dict]]:
     dataset_name = cache.get("meta", {}).get("dataset", "")
     predictions: List[List[str]] = []
-    references: List[str] = []
+    refs: List[dict] = []
     for task in cache["tasks"]:
         ref = task["reference"]
-        references.append(code_eval_reference_string(ref))
-        completions = [_quality_postprocess(c, dataset_name) for c in task[which]]
+        refs.append(ref)
+        lang = ref.get("language")
+        completions = [
+            _quality_postprocess(c, dataset_name, lang) for c in task[which]
+        ]
         predictions.append(
-            [full_program_from_completion(ref, comp) for comp in completions]
+            [assemble_program(ref, comp) for comp in completions]
         )
-    return predictions, references
+    return predictions, refs
 
 
-def _run_code_eval(predictions: List[List[str]], references: List[str], pass_k: List[int]) -> Dict[str, Any]:
+def _predictions_and_references(
+    cache: Dict[str, Any], which: str
+) -> tuple[List[List[str]], List[str]]:
+    """Build code_eval predictions (full programs) and reference strings."""
+    predictions, refs = _assembled_predictions(cache, which)
+    return predictions, [code_eval_reference_string(ref) for ref in refs]
+
+
+def _run_code_eval(
+    predictions: List[List[str]], references: List[str], pass_k: List[int]
+) -> Dict[str, Any]:
     os.environ.setdefault("HF_ALLOW_CODE_EVAL", "1")
     from evaluate import load
 
     metric = load("code_eval")
-    # HF code_eval accepts k as list
     results, pass_info = metric.compute(
         references=references,
         predictions=predictions,
@@ -93,21 +125,75 @@ def _run_code_eval(predictions: List[List[str]], references: List[str], pass_k: 
     return {"results": results, "pass_info": pass_info}
 
 
-def _pass1_judger_smoke(cache: Dict[str, Any]) -> Dict[str, float]:
-    """Optional debug: PassOrNotJudger on sample 0 only."""
-    judger = PassOrNotJudger()
-    wm_scores = []
-    unwm_scores = []
-    dataset_name = cache.get("meta", {}).get("dataset", "")
+def _run_octopack(
+    predictions: List[List[str]],
+    references: List[str],
+    language: str,
+    pass_k: List[int],
+) -> Dict[str, Any]:
+    os.environ.setdefault("HF_ALLOW_CODE_EVAL", "1")
+    from evaluate import load
+
+    lang = (language or "").strip().lower()
+    metric = load("Muennighoff/code_eval_octopack")
+    prepared = prepare_octopack_predictions(predictions, lang)
+    kwargs = {
+        "references": references,
+        "predictions": prepared,
+        "language": octopack_language(lang),
+        "timeout": LANGUAGE_TO_TIMEOUT.get(lang, 10),
+        "num_workers": LANGUAGE_TO_NUM_WORKERS.get(lang, 1),
+    }
+    try:
+        results, pass_info = metric.compute(**kwargs, k=pass_k)
+    except TypeError:
+        results, pass_info = metric.compute(**kwargs)
+    if isinstance(results, dict) and pass_k:
+        keep = {f"pass@{k}" for k in pass_k}
+        results = {k: v for k, v in results.items() if k in keep} or results
+    return {"results": results, "pass_info": pass_info}
+
+
+def _ds1000_pass_at_k(
+    cache: Dict[str, Any],
+    which: str,
+    judger: DS1000Judger,
+    pass_k: List[int],
+) -> Dict[str, float]:
+    dataset_name = cache.get("meta", {}).get("dataset", "ds1000")
+    n_list: List[int] = []
+    c_list: List[int] = []
     for task in cache["tasks"]:
         ref = task["reference"]
+        completions = [
+            _quality_postprocess(c, dataset_name) for c in task[which]
+        ]
+        outcomes = [int(judger.analyze(comp, ref)) for comp in completions]
+        n_list.append(len(outcomes))
+        c_list.append(sum(outcomes))
+    return mean_pass_at_ks(n_list, c_list, pass_k)
+
+
+def _pass1_judger_smoke(cache: Dict[str, Any], dataset=None) -> Dict[str, float]:
+    """Optional debug: PassOrNotJudger / DS1000Judger on sample 0 only."""
+    dataset_name = cache.get("meta", {}).get("dataset", "")
+    if dataset_name == "ds1000":
+        lookup = getattr(dataset, "problem_by_reference", {}) if dataset is not None else {}
+        judger = DS1000Judger(lookup)
+    else:
+        judger = PassOrNotJudger()
+    wm_scores = []
+    unwm_scores = []
+    for task in cache["tasks"]:
+        ref = task["reference"]
+        lang = ref.get("language")
         wm0 = (
-            _quality_postprocess(task["watermarked"][0], dataset_name)
+            _quality_postprocess(task["watermarked"][0], dataset_name, lang)
             if task["watermarked"]
             else ""
         )
         unwm0 = (
-            _quality_postprocess(task["unwatermarked"][0], dataset_name)
+            _quality_postprocess(task["unwatermarked"][0], dataset_name, lang)
             if task["unwatermarked"]
             else ""
         )
@@ -119,12 +205,23 @@ def _pass1_judger_smoke(cache: Dict[str, Any]) -> Dict[str, float]:
     }
 
 
+def _quality_json_name(args: argparse.Namespace) -> str:
+    slug = dataset_filename_slug(args.dataset, args.language, args.library)
+    if slug == args.dataset:
+        return f"{args.algorithm}_{args.dataset}_pass.json"
+    return f"{args.algorithm}_{slug}_{model_slug(args.model)}_pass.json"
+
+
 def run_quality(args: argparse.Namespace) -> dict:
-    if args.dataset not in CODE_EVAL_DATASETS and not args.pass1_judger:
+    if args.dataset not in QUALITY_DATASETS and not args.pass1_judger:
         raise ValueError(
-            f"Official Pass@k via code_eval supports {sorted(CODE_EVAL_DATASETS)} "
-            f"in this pass (got {args.dataset}). Use --pass1_judger for a smoke check, "
-            "or wait for HumanEvalPack/DS-1000 harness wiring."
+            f"Official Pass@k supports {sorted(QUALITY_DATASETS)} "
+            f"(got {args.dataset}). Use --pass1_judger for a smoke check."
+        )
+    if args.dataset == "humanevalpack" and args.pass1_judger:
+        raise ValueError(
+            "PassOrNotJudger is Python exec only. Use official OctoPack Pass@k "
+            "for HumanEvalPack C++/Java/JS (omit --pass1_judger)."
         )
 
     max_k = max(args.pass_k) if args.pass_k else 1
@@ -169,6 +266,8 @@ def run_quality(args: argparse.Namespace) -> dict:
         temperature=args.temperature,
         dtype=resolve_dtype_name(args.dtype, args.device),
         prompt_mode=args.prompt_mode,
+        language=args.language,
+        library=args.library,
     )
     gens_path = build_cache_path(
         args.output_dir,
@@ -178,11 +277,13 @@ def run_quality(args: argparse.Namespace) -> dict:
         args.n_samples,
         args.generations_path,
         prompt_mode=args.prompt_mode,
+        language=args.language,
+        library=args.library,
     )
 
     payload: Dict[str, Any] = {
         "rq": "RQ1",
-        "metric": "pass@k (code_eval unbiased estimator)",
+        "metric": "pass@k (Chen et al. unbiased estimator)",
         "algorithm": args.algorithm,
         "dataset": args.dataset,
         "model": args.model,
@@ -193,6 +294,8 @@ def run_quality(args: argparse.Namespace) -> dict:
         "temperature": args.temperature,
         "seed": args.seed,
         "prompt_mode": args.prompt_mode,
+        "language": args.language,
+        "library": args.library,
     }
 
     if args.dataset in CODE_EVAL_DATASETS:
@@ -204,17 +307,45 @@ def run_quality(args: argparse.Namespace) -> dict:
         unwm_eval = _run_code_eval(unwm_pred, refs, args.pass_k)
         payload["watermarked"] = wm_eval["results"]
         payload["unwatermarked"] = unwm_eval["results"]
-        # pass_info can be large; keep aggregate results primarily
         payload["notes"] = (
             "Unbiased Pass@k via evaluate.load('code_eval') (Chen et al. Fig. 3). "
             "Set HF_ALLOW_CODE_EVAL=1. Generations shared with RQ2 detectability."
         )
+    elif args.dataset in OCTOPACK_DATASETS:
+        lang = args.language
+        wm_pred, refs = _predictions_and_references(cache, "watermarked")
+        unwm_pred, _ = _predictions_and_references(cache, "unwatermarked")
+        print(f"Running code_eval_octopack ({lang}) on watermarked samples...")
+        wm_eval = _run_octopack(wm_pred, refs, lang, args.pass_k)
+        print(f"Running code_eval_octopack ({lang}) on unwatermarked samples...")
+        unwm_eval = _run_octopack(unwm_pred, refs, lang, args.pass_k)
+        payload["watermarked"] = wm_eval["results"]
+        payload["unwatermarked"] = unwm_eval["results"]
+        payload["notes"] = (
+            "Unbiased Pass@k via evaluate.load('Muennighoff/code_eval_octopack'). "
+            "Needs g++ / javac / node depending on --language. "
+            "Detect still uses prompt-stripped completions only."
+        )
+    elif args.dataset in DS1000_DATASETS:
+        judger = DS1000Judger(getattr(dataset, "problem_by_reference", {}))
+        print("Running DS-1000 problem.test on watermarked samples...")
+        payload["watermarked"] = _ds1000_pass_at_k(
+            cache, "watermarked", judger, args.pass_k
+        )
+        print("Running DS-1000 problem.test on unwatermarked samples...")
+        payload["unwatermarked"] = _ds1000_pass_at_k(
+            cache, "unwatermarked", judger, args.pass_k
+        )
+        payload["notes"] = (
+            "Unbiased Pass@k (Chen) over HKUNLP problem.test binaries. "
+            "Cache stores the completion only; the harness sees prompt + completion."
+        )
 
     if args.pass1_judger:
-        payload["pass1_judger"] = _pass1_judger_smoke(cache)
+        payload["pass1_judger"] = _pass1_judger_smoke(cache, dataset=dataset)
 
     out_dir = ensure_output_dir(f"{args.output_dir}/quality")
-    out_path = out_dir / f"{args.algorithm}_{args.dataset}_pass.json"
+    out_path = out_dir / _quality_json_name(args)
     write_json(out_path, payload)
     print(f"Wrote {out_path}")
     if "watermarked" in payload:
@@ -231,7 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pass1_judger",
         action="store_true",
-        help="Also run PassOrNotJudger on sample 0 (debug / smoke).",
+        help="Also run PassOrNotJudger / DS1000Judger on sample 0 (debug / smoke).",
     )
     return parser
 

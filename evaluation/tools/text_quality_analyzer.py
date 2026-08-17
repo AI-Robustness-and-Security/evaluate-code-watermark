@@ -245,7 +245,7 @@ class PassOrNotJudger(ReferencedTextQualityAnalyzer):
       humaneval_check  — prompt + completion + test + check(entry_point)
       mbpp_asserts     — prompt + completion + assert lines (no check())
       humanevalpack    — prompt + completion + test; skip appended check if already present
-      ds1000_harness   — stub (raises NotImplementedError)
+      ds1000_harness   — use DS1000Judger (HKUNLP problem.test)
     """
 
     def __init__(self) -> None:
@@ -322,15 +322,26 @@ class PassOrNotJudger(ReferencedTextQualityAnalyzer):
 
 
 class DS1000Judger(ReferencedTextQualityAnalyzer):
-    """Stub for DS-1000 harness-based grading (code-watermark / HKUNLP)."""
+    """Grade a DS-1000 completion via HKUNLP ``problem.test(prompt + completion)``."""
+
+    def __init__(self, problem_by_reference=None) -> None:
+        self.problem_by_reference = problem_by_reference or {}
 
     def analyze(self, text: str, reference: dict):
-        raise NotImplementedError(
-            "DS1000Judger is a stub. Implement via the DS-1000 problem harness "
-            "(reference_code lookup + problem.test(gen)) as in "
-            "code-watermark/lm_eval/tasks/ds1000.py. "
-            f"Got task_id={reference.get('task_id')}, library={reference.get('library')}."
-        ) 
+        from evaluation.tools.pass_at_k import assemble_program
+
+        ref_code = reference.get("reference_code")
+        problem = self.problem_by_reference.get(ref_code)
+        if problem is None:
+            raise KeyError(
+                f"No DS-1000 problem for reference_code={ref_code!r} "
+                f"(task_id={reference.get('task_id')}, library={reference.get('library')})."
+            )
+        program = assemble_program(reference, text)
+        try:
+            return 1 if problem.test(program) else 0
+        except BaseException:
+            return 0 
 
 class GPTTextDiscriminator(ExternalDiscriminatorTextQualityAnalyzer):
     """GPT text discriminator for text quality analysis."""

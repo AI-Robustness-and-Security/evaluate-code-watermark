@@ -380,17 +380,13 @@ class MBPPDataset(BaseDataset):
 
 class DS1000Dataset(BaseDataset):
     """
-    DS-1000 loader (completion mode first).
+    DS-1000 loader (completion mode).
 
-    Expected fields (varies by export): prompt, reference_code, library/metadata,
-    optional test / code_context.
-
-    code-watermark grades via problem.test(generation), not exec+check.
-    eval_mode=ds1000_harness — judger is a stub until the HKUNLP harness is wired.
+    Prompts and grading come from the HKUNLP zip (same pin as code-watermark),
+    not from xlangai/DS-1000 JSONL. ``eval_mode=ds1000_harness``.
     """
 
-    DEFAULT_PATH = "dataset/ds1000/ds1000.jsonl"
-    HF_PATH = "xlangai/DS-1000"
+    DEFAULT_ROOT = "dataset/ds1000"
 
     def __init__(
         self,
@@ -400,54 +396,45 @@ class DS1000Dataset(BaseDataset):
         from_huggingface: bool = False,
     ) -> None:
         super().__init__(max_samples)
-        self.data_source = data_source or self.DEFAULT_PATH
+        self.data_source = data_source
         self.library = library
         self.from_huggingface = from_huggingface
+        self.problem_by_reference: Dict[str, Any] = {}
         self.load_data()
 
-    def _download_hf(self) -> List[Dict[str, Any]]:
-        from datasets import load_dataset
-
-        ds = load_dataset(self.HF_PATH)
-        split = ds["test"] if "test" in ds else ds[list(ds.keys())[0]]
-        return [dict(row) for row in split]
-
     def load_data(self):
-        path = Path(self.data_source)
-        if self.from_huggingface:
-            path = _maybe_load_hf(self.data_source, self._download_hf, Path(self.DEFAULT_PATH))
-        path = _require_local_file(
-            str(path),
-            "DS-1000",
-            "download xlangai/DS-1000 into dataset/ds1000/ or use from_huggingface=True",
+        from evaluation.tools.ds1000_harness import load_ds1000_problems
+
+        root = Path(self.data_source) if self.data_source else Path(self.DEFAULT_ROOT)
+        if root.is_file():
+            raise ValueError(
+                "DS-1000 no longer loads HF JSONL. Point --data_source at "
+                "dataset/ds1000 (HKUNLP source + ds1000_data/), or omit it "
+                "and pass --from_huggingface to download."
+            )
+        if not root.is_dir():
+            root = Path(self.DEFAULT_ROOT)
+
+        problems = load_ds1000_problems(
+            root=root,
+            library=self.library,
+            download=self.from_huggingface,
         )
         count = 0
-        for item in _iter_json_or_jsonl(path):
+        for i, problem in enumerate(problems):
             if count >= self.max_samples:
                 break
-            meta = item.get("metadata") or {}
-            lib = item.get("library") or meta.get("library") or meta.get("lib")
-            if self.library is not None and lib is not None:
-                if str(lib).lower() != str(self.library).lower():
-                    continue
-
-            # Completion mode: match code-watermark get_prompt → doc["prompt"] only.
-            prompt = item.get("prompt")
-            if prompt is None:
-                raise KeyError(
-                    f"DS-1000 record missing prompt field (completion mode): "
-                    f"keys={list(item.keys())}"
-                )
-
-            reference_code = item.get("reference_code") or item.get("reference") or ""
-            test = item.get("test") or item.get("test_code") or ""
+            prompt = problem["prompt"]
+            reference_code = problem["reference_code"]
+            lib = problem["lib"]
             self.prompts.append(prompt)
+            self.problem_by_reference[reference_code] = problem
             self.references.append(
                 {
                     "task": prompt,
-                    "test": test,
-                    "entry_point": item.get("entry_point") or meta.get("entry_point") or "solution",
-                    "task_id": item.get("task_id") or item.get("id") or meta.get("problem_id"),
+                    "test": "",
+                    "entry_point": "solution",
+                    "task_id": f"{lib}/{i}",
                     "library": lib,
                     "reference_code": reference_code,
                     "eval_mode": EVAL_DS1000_HARNESS,
@@ -458,19 +445,14 @@ class DS1000Dataset(BaseDataset):
 
 class HumanEvalPackDataset(BaseDataset):
     """
-    HumanEvalPack loader (Python first; aligned with code-watermark synthesize/instruct).
+    HumanEvalPack synthesize loader (C++/Java/JS).
 
-    Expected HF fields (bigcode/humanevalpack): prompt, declaration, instruction,
-    canonical_solution, test (often already includes check(...)), entry_point,
-    language / config name.
-
-    Generation prompt: instruction.strip() + "\\n\\n" + prompt_base (instruct style).
-    Judger task: bare prompt_base only (exec-safe; matches code-watermark postprocess).
-    eval_mode=humanevalpack — do not double-append check().
+    Generation prompt: instruction.strip() + "\\n\\n" + prompt_base (code-watermark
+    instruct). Judger task: bare HF ``prompt`` (not the instruct wrap).
     """
 
-    DEFAULT_PATH = "dataset/humanevalpack/humanevalpack.jsonl"
     HF_PATH = "bigcode/humanevalpack"
+    LANGUAGES = ("cpp", "java", "js")
 
     def __init__(
         self,
@@ -480,46 +462,53 @@ class HumanEvalPackDataset(BaseDataset):
         from_huggingface: bool = False,
     ) -> None:
         super().__init__(max_samples)
-        self.data_source = data_source or self.DEFAULT_PATH
-        self.language = language
+        if not language:
+            raise ValueError(
+                "HumanEvalPack requires --language {cpp,java,js}."
+            )
+        lang = str(language).strip().lower()
+        if lang not in self.LANGUAGES:
+            raise ValueError(
+                f"HumanEvalPack language must be one of {self.LANGUAGES}, got {language!r}."
+            )
+        self.language = lang
+        self.data_source = data_source or f"dataset/humanevalpack/{lang}.jsonl"
         self.from_huggingface = from_huggingface
         self.load_data()
 
     def _download_hf(self) -> List[Dict[str, Any]]:
         from datasets import load_dataset
 
-        lang = self.language or "python"
-        ds = load_dataset(self.HF_PATH, lang)
+        ds = load_dataset(self.HF_PATH, self.language)
         split = ds["test"] if "test" in ds else ds[list(ds.keys())[0]]
         rows = []
         for row in split:
             item = dict(row)
-            item.setdefault("language", lang)
+            item.setdefault("language", self.language)
             rows.append(item)
         return rows
 
     def load_data(self):
         path = Path(self.data_source)
+        cache_path = Path(f"dataset/humanevalpack/{self.language}.jsonl")
         if self.from_huggingface:
-            path = _maybe_load_hf(
-                self.data_source, self._download_hf, Path(self.DEFAULT_PATH)
-            )
+            path = _maybe_load_hf(self.data_source, self._download_hf, cache_path)
         path = _require_local_file(
             str(path),
             "HumanEvalPack",
-            "download bigcode/humanevalpack into dataset/humanevalpack/ "
-            "or use from_huggingface=True",
+            "download bigcode/humanevalpack into dataset/humanevalpack/{cpp,java,js}.jsonl "
+            "or use --from_huggingface",
         )
         count = 0
         for item in _iter_json_or_jsonl(path):
             if count >= self.max_samples:
                 break
-            lang = item.get("language") or item.get("lang")
-            if self.language is not None and lang is not None:
-                if str(lang).lower() != str(self.language).lower():
-                    continue
+            lang = (item.get("language") or item.get("lang") or self.language)
+            if str(lang).lower() != self.language:
+                continue
 
-            # prompt_base = signature/docs for judging (code-watermark get_prompt_base)
+            # Do not strip the code stub (HumanEval .strip() dropped trailing
+            # newlines and interacted badly with stop words).
             prompt_base = item.get("prompt") or item.get("declaration")
             if prompt_base is None:
                 raise KeyError(
@@ -537,12 +526,11 @@ class HumanEvalPackDataset(BaseDataset):
             self.prompts.append(generation_prompt)
             self.references.append(
                 {
-                    # Bare signature for PassOrNotJudger exec; not the instruct wrap.
                     "task": prompt_base,
                     "test": test,
                     "entry_point": entry_point,
                     "task_id": item.get("task_id") or item.get("name") or item.get("id"),
-                    "language": lang,
+                    "language": self.language,
                     "generation_prompt": generation_prompt,
                     "eval_mode": EVAL_HUMANEVALPACK,
                 }

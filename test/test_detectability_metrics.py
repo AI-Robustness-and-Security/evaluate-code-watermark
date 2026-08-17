@@ -230,6 +230,59 @@ class TestDetectabilityJsonFilename(unittest.TestCase):
             "KGW_humaneval_starcoder2-7b_none_native_target_fpr0.01_instruct.json",
         )
 
+    def test_includes_humanevalpack_language(self):
+        from argparse import Namespace
+        from experiments.run_detectability import detectability_json_filename
+
+        args = Namespace(
+            algorithm="SynthID",
+            dataset="humanevalpack",
+            model="bigcode/starcoder2-7b",
+            attack="none",
+            detector="native",
+            gof_test="kuiper",
+            threshold_mode="dynamic",
+            rule="target_fpr",
+            target_fpr=0.01,
+            prompt_mode="completion",
+            language="cpp",
+            library=None,
+        )
+        name = detectability_json_filename(args, {})
+        self.assertEqual(
+            name,
+            "SynthID_humanevalpack-cpp_starcoder2-7b_none_native_target_fpr0.01.json",
+        )
+
+
+class TestDs1000Canonicalize(unittest.TestCase):
+    def test_library_keys(self):
+        from evaluation.tools.ds1000_harness import canonicalize_library
+
+        self.assertIsNone(canonicalize_library(None))
+        self.assertIsNone(canonicalize_library("all"))
+        self.assertEqual(canonicalize_library("numpy"), "Numpy")
+        with self.assertRaises(ValueError):
+            canonicalize_library("seaborn")
+
+
+class TestOctopackPrep(unittest.TestCase):
+    def test_cpp_strips_main_and_adds_includes(self):
+        from evaluation.tools.humanevalpack_eval import prepare_octopack_programs
+
+        prog = "int add(int a, int b) { return a + b; }\nint main() { return 0; }\n"
+        out = prepare_octopack_programs([prog], "cpp")[0]
+        self.assertIn("#include<vector>", out)
+        self.assertIn("int add", out)
+        self.assertNotIn("int main", out)
+
+    def test_java_strips_empty_main_class(self):
+        from evaluation.tools.humanevalpack_eval import prepare_octopack_programs
+
+        prog = "class Solution { int x; }\npublic class Main {\n    }\n"
+        out = prepare_octopack_programs([prog], "java")[0]
+        self.assertNotIn("public class Main", out)
+
 
 if __name__ == "__main__":
     unittest.main()

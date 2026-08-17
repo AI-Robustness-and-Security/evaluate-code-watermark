@@ -81,6 +81,10 @@ python -m experiments.run_detectability \
 
 Quality and detectability share one generation cache under
 `outputs/generations/{algorithm}_{dataset}_{model}_n{n_samples}.json`.
+HumanEvalPack adds `-{cpp|java|js}` after the dataset name; DS-1000 adds
+`-{library}` when `--library` is set (omit it for all seven libraries).
+Instruct chat-template runs add `_instruct` before `.json`. Detect JSON
+and `detect_ckpt/` files use the same slugs.
 
 Each task entry has **`watermarked` / `unwatermarked` as lists of length
 `n_samples`** (independent samples for the same prompt)—not one long
@@ -129,19 +133,22 @@ same convention as OpenAI HumanEval / `code-watermark`. After the stop
 cut, HumanEval also drops the next column-0 line once an indented body
 has started (`truncate_at_dedent`). MBPP uses a different list
 (`\nclass`, `\nassert`, `\n"""`, `\nprint`, `\nif`, `\n<|/`) and a regex
-split. DS-1000 is left unchanged.
+split. DS-1000 stops at `</code>` / `# SOLUTION END` after dropping `BEGIN SOLUTION` markers. HumanEvalPack C++/Java/JS use brace-based `remove_last_block` (no Python `\ndef` stops).
 
 The shared cache stores **prompt-stripped, stop-truncated completions**.
-RQ1 and RQ2 then concatenate differently:
+RQ1 and RQ2 then concatenate differently (`assemble_program` in
+`evaluation/tools/pass_at_k.py`):
 
 | Stage | What is used |
 |---|---|
-| **Detect (RQ2)** | completion only (MarkLLM `WatermarkedTextDetectionPipeline`; do not score the unwatermarked prompt) |
-| **Pass@k (RQ1)** | `prompt + completion + test + check(entry_point)` — same executable unit as `code-watermark` `postprocess_generation` + HF `code_eval` |
+| **Detect (RQ2)** | completion only (do not re-prepend the dataset prompt, instruct wrap, or chat template) |
+| **Pass@k HumanEval / MBPP** | `task + completion` (+ test / `check(entry_point)` via HF `code_eval`) |
+| **Pass@k HumanEvalPack** | bare code stub (`reference["task"]`) + completion, then OctoPack (not the NL instruct string in `cache["prompt"]`) |
+| **Pass@k DS-1000** | `prompt + completion` into HKUNLP `problem.test()`; Chen Pass@k over the binaries |
 
-`run_quality.py` rebuilds the full program with
-`full_program_from_completion` before `code_eval`. Detection never
-re-prepends the prompt.
+Detection never re-prepends the prompt. Do not use `find_code_start` here:
+that existed in code-watermark because they stored `stub+body` but detected
+against the full instruct prefix.
 
 You do **not** need to run `run_generate.py` first. Both
 `run_quality.py` and `run_detectability.py` call `generate_or_load`:
@@ -155,16 +162,36 @@ python -m experiments.run_generate \
   --n_samples 20 --max_samples 20 --temperature 0.2 --seed 42
 ```
 
-`--prompt_mode` (default `completion`) is how the dataset prompt is fed to generate. `completion` is the raw task prefix (StarCoder-style fill-in). `instruct` wraps that prefix with the tokenizer chat template (user turn, `add_generation_prompt=True`) for chat/instruct models such as Qwen2.5-Coder-Instruct. Completions are still prompt-stripped for detect and Pass@k; the cache keeps the original dataset prompt. Instruct caches use an `_instruct` suffix so they do not overwrite completion runs.
+`--prompt_mode` (default `completion`) is how the **dataset** prompt is fed to generate. `completion` is fill-in (StarCoder). `instruct` wraps that string with the tokenizer chat template (user turn, `add_generation_prompt=True`) for chat models such as Qwen2.5-Coder-Instruct. This is **not** the same as HumanEvalPack’s dataset-level `instruction + stub` (always applied). Completions are still prompt-stripped for detect; the cache keeps the original dataset prompt.
 
-**Quality — unbiased Pass@k** (Chen et al. Fig. 3 via HF `code_eval`; HumanEval / MBPP):
+**Quality — unbiased Pass@k** (Chen et al. Fig. 3):
+
+HumanEval / MBPP use HF `code_eval`. HumanEvalPack (cpp/java/js) uses
+`Muennighoff/code_eval_octopack` (`g++` / `javac` / Node). DS-1000 uses
+HKUNLP `problem.test` + the same Chen estimator. Set `HF_ALLOW_CODE_EVAL=1`.
 
 ```bash
 export HF_ALLOW_CODE_EVAL=1
 python -m experiments.run_quality \
   --algorithm KGW --dataset humaneval --max_samples 10 --n_samples 2 --pass_k 1 2 \
   --reuse_generations
+
+# HumanEvalPack synthesize (C++ / Java / JS). --language is required.
+python -m experiments.run_quality \
+  --algorithm SynthID --dataset humanevalpack --language cpp \
+  --from_huggingface --n_samples 20 --pass_k 1 10
+
+# DS-1000 completion (HKUNLP zip; --library optional)
+python -m experiments.run_quality \
+  --algorithm SynthID --dataset ds1000 --library numpy \
+  --from_huggingface --n_samples 20 --pass_k 1 10
 ```
+
+Quality JSON under `outputs/quality/`: HumanEval/MBPP stay
+`{algorithm}_{dataset}_pass.json`. HumanEvalPack/DS-1000 use
+`{algorithm}_{slug}_{model}_pass.json` (slug includes `-{language}` or
+`-{library}`). Same `--language` / `--library` flags apply to
+`run_detectability` / `run_detectability_ckpt`.
 
 **Detectability** (generate-on-miss / reuse the same cache; scores
 prompt-stripped, stop-truncated completions only — not `prompt + body`):
@@ -293,7 +320,7 @@ python -m experiments.run_detectability \
   --n_samples 2 --max_samples 5 --detector native
 ```
 
-Defaults: `--n_samples 20`, `--pass_k 1 10`, `--temperature 0.2`, `--reuse_generations`, `--target_fpr 0.01`. Use `--force_regenerate` to overwrite the cache. `PassOrNotJudger` remains available via `--pass1_judger` for a single-sample smoke check.
+Defaults: `--n_samples 20`, `--pass_k 1 10`, `--temperature 0.2`, `--reuse_generations`, `--target_fpr 0.01`. Use `--force_regenerate` to overwrite the cache. `--pass1_judger` is a Python-`exec` smoke check for HumanEval/MBPP and HKUNLP `problem.test` on sample 0 for DS-1000; do not use it for HumanEvalPack C++/Java/JS (OctoPack is the official path).
 
 ## Datasets and judging
 
@@ -303,14 +330,16 @@ Prompts and references follow [code-watermark](../code-watermark) `lm_eval` task
 |---|---|---|---|---|
 | `HumanEvalDataset` | `dataset/human_eval/test.jsonl` | Full prompt incl. `>>>` doctests | `code_eval` | `humaneval_check` |
 | `MBPPDataset` | `dataset/mbpp/` | 3-shot InCoder (default) | `code_eval` | `mbpp_asserts` |
-| `DS1000Dataset` | `dataset/ds1000/` | Completion `prompt` | stub | `ds1000_harness` |
-| `HumanEvalPackDataset` | `dataset/humanevalpack/` | Instruct gen / bare judge task | stub | `humanevalpack` |
+| `DS1000Dataset` | `dataset/ds1000/` (HKUNLP zip) | Completion `prompt` | `problem.test` + Chen | `ds1000_harness` |
+| `HumanEvalPackDataset` | `dataset/humanevalpack/{cpp,java,js}.jsonl` | Instruct gen (`instruction` + stub); judge on bare stub | `code_eval_octopack` | `humanevalpack` |
+
+`--from_huggingface` downloads HumanEvalPack per language (does not overwrite a single shared JSONL) and the HKUNLP DS-1000 zip into `dataset/ds1000/` (gitignored). Synthesize-only for HumanEvalPack; completion-only for DS-1000 (no insertion).
 
 ## Experiments
 
 Run from `evaluate-code-watermark/`.
 
-Shared flags include: `--algorithm`, `--dataset`, `--model`, `--dtype` (default `bfloat16`), `--prompt_mode {completion,instruct}` (default `completion`), `--n_samples`, `--pass_k`, `--temperature`, `--seed`, `--reuse_generations` / `--force_regenerate`, `--generations_path`, `--detect_sample_index` (RQ2: score the `i`-th sample per prompt when `n_samples > 1`), `--from_huggingface`, `--mbpp_zero_shot`, … Device/dtype are independent of `--detector native` vs `gof`.
+Shared flags include: `--algorithm`, `--dataset`, `--model`, `--dtype` (default `bfloat16`), `--prompt_mode {completion,instruct}` (default `completion`), `--language {cpp,java,js}` (required for HumanEvalPack), `--library` (optional DS-1000 filter), `--n_samples`, `--pass_k`, `--temperature`, `--seed`, `--reuse_generations` / `--force_regenerate`, `--generations_path`, `--detect_sample_index` (RQ2: score the `i`-th sample per prompt when `n_samples > 1`), `--from_huggingface`, `--mbpp_zero_shot`, … Device/dtype are independent of `--detector native` vs `gof`. HumanEvalPack Pass@k needs `g++` / `javac` / Node depending on language.
 
 ```bash
 # RQ3 — length / entropy vs detection
@@ -348,19 +377,22 @@ python -m unittest \
 - `scripts/` — offline cache postprocess (`postprocess_generations_cache`)
 - `visualize/`, `font/` — MarkLLM visualization assets
 - `config/` — per-algorithm JSON configs
-- `dataset/` — HumanEval + placeholders for other benchmarks
+- `dataset/` — HumanEval/MBPP JSONL; HumanEvalPack/DS-1000 downloaded locally (gitignored)
 
 ## Changes since `648a1d9` (Update json naming in detectability.clean path)
 
-Stop-truncated shared cache, ROC-style TPR@FPR, fixed-threshold mode, and
-skip-not-score for short SynthID completions. Do **not** commit
-`outputs/`, downloaded MBPP JSONL, or rebuilt Cython `levenshtein.c`.
+Stop-truncated shared cache, ROC-style TPR@FPR, fixed-threshold mode,
+skip-not-score for short completions, `--prompt_mode`, and HumanEvalPack /
+DS-1000 wiring. Do **not** commit `outputs/`, downloaded MBPP/HumanEvalPack
+JSONL, the DS-1000 zip/tree, or rebuilt Cython `levenshtein.c`.
 
 ### Added
 
 | File | Role |
 |---|---|
-| `evaluation/tools/code_completion.py` | HumanEval/MBPP stop lists, `stop_at_stop_token` / `first_block`, `truncate_at_dedent`, HF `EndOfFunctionCriteria`, `watermark_code_stopping`, `format_generation_prompt` |
+| `evaluation/tools/code_completion.py` | HumanEval/MBPP stop lists, HEP `remove_last_block`, DS-1000 SOLUTION prefix/stops, chat-template `format_generation_prompt` |
+| `evaluation/tools/humanevalpack_eval.py` | OctoPack language map, cpp/java program tweaks, timeouts/workers |
+| `evaluation/tools/ds1000_harness.py` | HKUNLP zip download + completion-mode problem load |
 | `scripts/postprocess_generations_cache.py` | Offline stop-truncate an existing `outputs/generations/` JSON (avoid regenerating) |
 | `scripts/__init__.py` | Package marker so `python -m scripts.postprocess_generations_cache` works |
 | `test/test_code_completion.py` | Stop-cut / nested-`if` / column-0 helper tests |
@@ -371,19 +403,22 @@ skip-not-score for short SynthID completions. Do **not** commit
 | File | What changed |
 |---|---|
 | `experiments/common.py` | `--prompt_mode {completion,instruct}`; `trust_remote_code=True` on model/tokenizer load |
-| `experiments/generation_cache.py` | `StoppingCriteria` during generate; TruncateTask + stop-truncated cache; `--prompt_mode` wrap / instruct filename suffix |
-| `experiments/run_detectability.py` | `--threshold_mode {dynamic,fixed}`; ROC TPR@FPR; skip `invalid`; detect JSON names include model slug |
-| `experiments/run_detectability_ckpt.py` | Same detect / skip / threshold logic as the non-ckpt runner |
-| `experiments/run_quality.py` | Stop-truncate (idempotent) instead of `CodeGenerationTextEditor`; still `prompt + completion` for `code_eval` |
+| `experiments/generation_cache.py` | Stop-truncated cache; `--prompt_mode` wrap; language/library in filenames |
+| `experiments/run_detectability.py` | `--threshold_mode`; ROC TPR@FPR; skip `invalid`; detect JSON includes model + language/library |
+| `experiments/run_detectability_ckpt.py` | Same detect / skip / threshold logic; language-aware ckpt names |
+| `experiments/run_quality.py` | `code_eval` (HE/MBPP), OctoPack (HEP), HKUNLP `problem.test` + Chen (DS-1000) |
+| `evaluation/dataset.py` | HEP requires `--language {cpp,java,js}`; DS-1000 loads HKUNLP zip not HF JSONL |
+| `evaluation/tools/pass_at_k.py` | `assemble_program`: HEP stub+body; DS-1000 `task + completion.strip()` |
+| `evaluation/tools/text_quality_analyzer.py` | `DS1000Judger` via HKUNLP `problem.test` (no longer a stub) |
 | `evaluation/tools/success_rate_calculator.py` | `get_roc_auc` / `get_tpr` / `find_code_start`; `FundamentalSuccessRateCalculator` score+threshold cuts; dynamic `target_fpr` uses ROC TPR |
 | `watermark/synthid/synthid.py` | Length `<= ngram_len` → `invalid` / `score=None` (not 0.5); empty `unfold`; bfloat16 `.float()` before numpy |
 | `watermark/kgw/kgw.py`, `sweet/sweet.py`, `unbiased/unbiased.py`, `pf/pf.py`, `exp_edit/exp_edit.py`, `its_edit/its_edit.py` | Same `unscored_detection` skip in `detect_watermark` (prefix/n-gram/empty) |
 | `watermark/base.py` | Shared `unscored_detection` / `min_detect_context_len` |
 | `detection/gof/adapter.py`, `detection/gof/wrapper.py` | Skip / `invalid` for empty or short SynthID pivots |
 | `evaluation/dataset.py` | MBPP few-shot: read problem text from `text` **or** HF `prompt` |
-| `test/test_detectability_metrics.py`, `test/test_dataset_contracts.py` | ROC TPR@FPR, skip counts, MBPP prompt-field contract |
-| `README.md` | This section, Pass@k vs detect, stop-word semantics, `--threshold_mode` |
+| `test/test_detectability_metrics.py`, `test/test_dataset_contracts.py`, `test/test_pass_at_k.py`, `test/test_code_completion.py` | ROC TPR@FPR, skip counts, HEP/DS-1000 assembly and stop contracts |
+| `README.md` | HumanEvalPack / DS-1000, Pass@k vs detect, `--language` / `--library` |
 
 ## Status
 
-Pass@k + shared generations are wired for HumanEval/MBPP. `run_detectability` / `run_quality` generate-on-miss into `outputs/generations/`. P-value detectors use `resolve_reverse` (not `-log(p)`). Short SynthID gens are skipped, not scored 0.5. DS-1000 harness, HumanEvalPack OctoPack, and EXPEdit/ITSEdit GoF pivots are follow-ups.
+Pass@k + shared generations are wired for HumanEval/MBPP, HumanEvalPack (cpp/java/js via OctoPack), and DS-1000 (HKUNLP `problem.test` + Chen). `run_detectability` / `run_quality` generate-on-miss into `outputs/generations/`. P-value detectors use `resolve_reverse` (not `-log(p)`). Short gens are skipped, not scored 0.5. EXPEdit/ITSEdit GoF pivots are follow-ups.

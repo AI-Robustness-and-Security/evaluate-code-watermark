@@ -40,6 +40,7 @@ def _postprocess_cache(payload: dict, dataset_override: str | None = None) -> di
     n_total = 0
     n_empty = 0
     for task in payload.get("tasks", []):
+        lang = (task.get("reference") or {}).get("language")
         for which in ("watermarked", "unwatermarked"):
             texts = task.get(which) or []
             new_list = []
@@ -48,7 +49,7 @@ def _postprocess_cache(payload: dict, dataset_override: str | None = None) -> di
                 if not text:
                     new_list.append(text)
                     continue
-                out = postprocess_completion(text, dataset)
+                out = postprocess_completion(text, dataset, language=lang)
                 if out != text:
                     n_changed += 1
                 if not (out or "").strip():
@@ -66,7 +67,7 @@ def _postprocess_cache(payload: dict, dataset_override: str | None = None) -> di
         if required not in editors:
             editors.append(required)
     meta["completion_editors"] = editors
-    meta["stop_words"] = stop_words_for(dataset)
+    meta["stop_words"] = stop_words_for(dataset, language=meta.get("language"))
     meta["postprocessed_at"] = datetime.now(timezone.utc).isoformat()
     meta["postprocess_stats"] = {
         "n_total": n_total,

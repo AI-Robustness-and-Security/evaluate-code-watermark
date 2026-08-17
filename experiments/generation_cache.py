@@ -46,6 +46,23 @@ def prompt_mode_filename_suffix(prompt_mode: str) -> str:
     return f"_{mode}"
 
 
+def dataset_filename_slug(
+    dataset: str,
+    language: Optional[str] = None,
+    library: Optional[str] = None,
+) -> str:
+    """Cache / detect / quality stem: ``humanevalpack-cpp``, ``ds1000-numpy``, …"""
+    key = dataset.lower().replace("-", "").replace("_", "")
+    if key == "humanevalpack" and language:
+        return f"humanevalpack-{str(language).strip().lower()}"
+    if key in ("ds1000", "ds-1000") and library:
+        lib = str(library).strip().lower()
+        if lib and lib != "all":
+            return f"ds1000-{lib}"
+        return "ds1000"
+    return dataset
+
+
 def build_cache_path(
     output_dir: str | Path,
     algorithm: str,
@@ -54,12 +71,15 @@ def build_cache_path(
     n_samples: int,
     generations_path: Optional[str] = None,
     prompt_mode: str = PROMPT_MODE_COMPLETION,
+    language: Optional[str] = None,
+    library: Optional[str] = None,
 ) -> Path:
     if generations_path:
         return Path(generations_path)
     root = ensure_output_dir(Path(output_dir) / "generations")
     suffix = prompt_mode_filename_suffix(prompt_mode)
-    return root / f"{algorithm}_{dataset}_{model_slug(model)}_n{n_samples}{suffix}.json"
+    slug = dataset_filename_slug(dataset, language=language, library=library)
+    return root / f"{algorithm}_{slug}_{model_slug(model)}_n{n_samples}{suffix}.json"
 
 
 def load_generations(path: str | Path) -> Dict[str, Any]:
@@ -97,10 +117,13 @@ def finalize_completion(
     prompt: str,
     dataset_name: str,
     tokenizer=None,
+    language: Optional[str] = None,
 ) -> str:
     """Strip prompt, then truncate at dataset stop words (code-watermark)."""
     return postprocess_completion(
-        strip_prompt(raw_text, prompt, tokenizer=tokenizer), dataset_name
+        strip_prompt(raw_text, prompt, tokenizer=tokenizer),
+        dataset_name,
+        language=language,
     )
 
 
@@ -129,18 +152,33 @@ def generate_samples_for_dataset(
         gen_prompt = format_generation_prompt(tokenizer, prompt, prompt_mode)
         reference = dataset.get_reference(i)
         task_id = reference.get("task_id", i)
+        language = reference.get("language")
 
         wm_list: List[str] = []
         unwm_list: List[str] = []
         for _ in range(n_samples):
-            with watermark_code_stopping(watermark, gen_prompt, dataset_name):
+            with watermark_code_stopping(
+                watermark, gen_prompt, dataset_name, language=language
+            ):
                 wm_raw = watermark.generate_watermarked_text(gen_prompt)
                 unwm_raw = watermark.generate_unwatermarked_text(gen_prompt)
             wm_list.append(
-                finalize_completion(wm_raw, gen_prompt, dataset_name, tokenizer=tokenizer)
+                finalize_completion(
+                    wm_raw,
+                    gen_prompt,
+                    dataset_name,
+                    tokenizer=tokenizer,
+                    language=language,
+                )
             )
             unwm_list.append(
-                finalize_completion(unwm_raw, gen_prompt, dataset_name, tokenizer=tokenizer)
+                finalize_completion(
+                    unwm_raw,
+                    gen_prompt,
+                    dataset_name,
+                    tokenizer=tokenizer,
+                    language=language,
+                )
             )
 
         tasks.append(
@@ -173,6 +211,8 @@ def generate_or_load(
     temperature: Optional[float] = None,
     dtype: Optional[str] = None,
     prompt_mode: str = PROMPT_MODE_COMPLETION,
+    language: Optional[str] = None,
+    library: Optional[str] = None,
     show_progress: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -188,6 +228,8 @@ def generate_or_load(
         n_samples,
         generations_path,
         prompt_mode=prompt_mode,
+        language=language,
+        library=library,
     )
 
     if reuse_generations and not force_regenerate and path.is_file():
@@ -234,8 +276,10 @@ def generate_or_load(
             "temperature": temperature,
             "dtype": dtype,
             "prompt_mode": prompt_mode,
+            "language": language,
+            "library": library,
             "completion_editors": list(CACHE_COMPLETION_EDITORS),
-            "stop_words": stop_words_for(dataset_name),
+            "stop_words": stop_words_for(dataset_name, language=language),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "path": str(path),
         },

@@ -17,10 +17,12 @@ from detection.gof.irwin_hall import (
     mean_g_cdf,
     transform_mean_g_to_uniform,
 )
-from evaluation.dataset import HumanEvalDataset, HumanEvalPackDataset, MBPPDataset
+from evaluation.dataset import DS1000Dataset, HumanEvalDataset, HumanEvalPackDataset, MBPPDataset
 from evaluation.tools.dataset_contract_check import (
     GOLDEN_HUMANEVAL,
     GOLDEN_HUMANEVALPACK,
+    GOLDEN_HUMANEVALPACK_JAVA,
+    GOLDEN_HUMANEVALPACK_JS,
     GOLDEN_MBPP,
     GOLDEN_MBPP_493,
     GOLDEN_MBPP_TRAIN,
@@ -149,11 +151,17 @@ class TestDatasetContracts(unittest.TestCase):
                 "\n".join(GOLDEN_MBPP_493["test_list"]),
             )
 
+    def test_humanevalpack_requires_language(self):
+        with self.assertRaises(ValueError):
+            HumanEvalPackDataset(data_source="unused.jsonl", max_samples=1)
+
     def test_humanevalpack_instruct_vs_bare_task(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "hep.jsonl"
             path.write_text(json.dumps(GOLDEN_HUMANEVALPACK) + "\n", encoding="utf-8")
-            ds = HumanEvalPackDataset(data_source=str(path), max_samples=1)
+            ds = HumanEvalPackDataset(
+                data_source=str(path), max_samples=1, language="cpp"
+            )
             gen = ds.get_prompt(0)
             ref = ds.get_reference(0)
             self.assertNotEqual(gen, ref["task"])
@@ -162,6 +170,48 @@ class TestDatasetContracts(unittest.TestCase):
             self.assertIn(GOLDEN_HUMANEVALPACK["prompt"], gen)
             self.assertEqual(ref["generation_prompt"], gen)
             self.assertEqual(ref["eval_mode"], "humanevalpack")
+            self.assertEqual(ref["language"], "cpp")
+
+    def test_humanevalpack_java_and_js_goldens(self):
+        for golden, lang in (
+            (GOLDEN_HUMANEVALPACK_JAVA, "java"),
+            (GOLDEN_HUMANEVALPACK_JS, "js"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / f"{lang}.jsonl"
+                path.write_text(json.dumps(golden) + "\n", encoding="utf-8")
+                ds = HumanEvalPackDataset(
+                    data_source=str(path), max_samples=1, language=lang
+                )
+                ref = ds.get_reference(0)
+                self.assertEqual(ref["task"], golden["prompt"])
+                self.assertEqual(ref["language"], lang)
+                self.assertTrue(
+                    ds.get_prompt(0).startswith(golden["instruction"].strip())
+                )
+
+    def test_ds1000_judger_uses_assembled_program(self):
+        from evaluation.tools.text_quality_analyzer import DS1000Judger
+
+        class _FakeProblem:
+            def test(self, gen):
+                return gen == "PRE\nans = 1"
+
+        judger = DS1000Judger({"R": _FakeProblem()})
+        ref = {
+            "eval_mode": "ds1000_harness",
+            "task": "PRE\n",
+            "reference_code": "R",
+        }
+        self.assertEqual(judger.analyze("  ans = 1  ", ref), 1)
+        self.assertEqual(judger.analyze("nope", ref), 0)
+
+    def test_ds1000_rejects_jsonl_data_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ds.jsonl"
+            path.write_text("{}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                DS1000Dataset(data_source=str(path), max_samples=1)
 
 
 class TestIrwinHallPIT(unittest.TestCase):

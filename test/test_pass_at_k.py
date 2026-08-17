@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 
 from evaluation.tools.pass_at_k import (
+    assemble_program,
     code_eval_reference_string,
     full_program_from_completion,
     mean_pass_at_k,
@@ -60,6 +61,14 @@ class TestPassAtK(unittest.TestCase):
         }
         self.assertEqual(code_eval_reference_string(ref), ref["test"])
 
+    def test_code_eval_reference_humanevalpack(self):
+        ref = {
+            "eval_mode": "humanevalpack",
+            "test": "assert add(1,2)==3",
+            "entry_point": "add",
+        }
+        self.assertEqual(code_eval_reference_string(ref), "\nassert add(1,2)==3")
+
     def test_full_program(self):
         ref = {"task": "def foo():\n"}
         self.assertEqual(full_program_from_completion(ref, "    return 1\n"), "def foo():\n    return 1\n")
@@ -77,6 +86,20 @@ class TestPassAtK(unittest.TestCase):
         prog = full_program_from_completion(ref, "    return 1\n")
         self.assertEqual(prog, 'def foo():\n    """doc"""\n    return 1\n')
         compile(prog, "<test>", "exec")
+
+    def test_assemble_humanevalpack_rstrip_concat(self):
+        ref = {
+            "eval_mode": "humanevalpack",
+            "task": "int add(int a, int b) {\n",
+        }
+        self.assertEqual(
+            assemble_program(ref, "    return a + b;\n}"),
+            "int add(int a, int b) {    return a + b;\n}",
+        )
+
+    def test_assemble_ds1000_prompt_plus_body(self):
+        ref = {"eval_mode": "ds1000_harness", "task": "PRE\n"}
+        self.assertEqual(assemble_program(ref, "  ans = 1  "), "PRE\nans = 1")
 
     def test_code_generation_editor_keeps_blank_lines_in_body(self):
         from evaluation.tools.text_editor import CodeGenerationTextEditor

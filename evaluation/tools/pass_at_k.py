@@ -81,10 +81,33 @@ def code_eval_reference_string(reference: dict) -> str:
         return "\n" + reference["test"] + "\n" + f"check({reference['entry_point']})"
     if mode == "mbpp_asserts":
         return reference["test"]
+    if mode == "humanevalpack":
+        # OctoPack / code-watermark get_reference: tests already include check().
+        return "\n" + reference["test"]
     raise ValueError(
         f"code_eval reference packing not supported for eval_mode={mode!r}. "
         "Use HumanEval or MBPP for official Pass@k in this pass."
     )
+
+
+def assemble_program(reference: dict, completion: str) -> str:
+    """Build the executable program for Pass@k from a cached completion.
+
+    HumanEval/MBPP: ``full_program_from_completion`` (newline-safe join).
+    HumanEvalPack: ``task.rstrip() + completion`` (code-watermark synthesize).
+    DS-1000: ``task + completion.strip()`` (prompt + insertion at eval time).
+    """
+    mode = reference.get("eval_mode", "humaneval_check")
+    task = reference.get("task", "")
+    if mode == "humanevalpack":
+        if task and completion.startswith(task):
+            return completion
+        return (task or "").rstrip() + completion
+    if mode == "ds1000_harness":
+        if task and completion.startswith(task):
+            return completion
+        return f"{task}{completion.strip()}"
+    return full_program_from_completion(reference, completion)
 
 
 def full_program_from_completion(reference: dict, completion: str) -> str:

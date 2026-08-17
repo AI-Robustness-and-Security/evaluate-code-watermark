@@ -61,6 +61,7 @@ from evaluation.tools.code_completion import (
 from experiments.generation_cache import (
     CACHE_COMPLETION_EDITORS,
     build_cache_path,
+    dataset_filename_slug,
     finalize_completion,
     model_slug,
     prompt_mode_filename_suffix,
@@ -132,8 +133,9 @@ def _sample_indices(n_samples: int, detect_sample_index: Optional[int]) -> List[
 
 def _ckpt_path(args: argparse.Namespace) -> Path:
     suffix = prompt_mode_filename_suffix(args.prompt_mode)
+    slug = dataset_filename_slug(args.dataset, args.language, args.library)
     name = (
-        f"{args.algorithm}_{args.dataset}_{model_slug(args.model)}"
+        f"{args.algorithm}_{slug}_{model_slug(args.model)}"
         f"_n{args.n_samples}_m{args.max_samples}{suffix}.jsonl"
     )
     return ensure_output_dir(f"{args.output_dir}/detect_ckpt") / name
@@ -181,8 +183,10 @@ def _build_generations_payload(
             "temperature": args.temperature,
             "dtype": resolve_dtype_name(args.dtype, args.device),
             "prompt_mode": args.prompt_mode,
+            "language": args.language,
+            "library": args.library,
             "completion_editors": list(CACHE_COMPLETION_EDITORS),
-            "stop_words": stop_words_for(args.dataset),
+            "stop_words": stop_words_for(args.dataset, language=args.language),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "path": str(gens_path),
             "source": "run_detectability_ckpt",
@@ -232,6 +236,8 @@ def run(args: argparse.Namespace) -> dict:
         args.n_samples,
         args.generations_path,
         prompt_mode=args.prompt_mode,
+        language=args.language,
+        library=args.library,
     )
 
     watermark = None
@@ -252,6 +258,7 @@ def run(args: argparse.Namespace) -> dict:
         for n, (kind, i, j) in enumerate(todo, 1):
             prompt = dataset.get_prompt(i)
             gen_prompt = format_generation_prompt(tokenizer, prompt, args.prompt_mode)
+            language = (dataset.get_reference(i) or {}).get("language")
             # Pin RNG per unit so resume matches an uninterrupted run.
             torch.manual_seed(_unit_seed(args.seed_base, kind, i, j, args.n_samples))
             if torch.cuda.is_available():
@@ -259,13 +266,19 @@ def run(args: argparse.Namespace) -> dict:
                     _unit_seed(args.seed_base, kind, i, j, args.n_samples)
                 )
 
-            with watermark_code_stopping(watermark, gen_prompt, args.dataset):
+            with watermark_code_stopping(
+                watermark, gen_prompt, args.dataset, language=language
+            ):
                 if kind == WATERMARKED:
                     raw = watermark.generate_watermarked_text(gen_prompt)
                 else:
                     raw = watermark.generate_unwatermarked_text(gen_prompt)
             text = finalize_completion(
-                raw, gen_prompt, args.dataset, tokenizer=tokenizer
+                raw,
+                gen_prompt,
+                args.dataset,
+                tokenizer=tokenizer,
+                language=language,
             )
             scored = _score_texts(detect_watermark, [text], attack_editors, prompt)
             if not scored:
@@ -363,6 +376,8 @@ def run(args: argparse.Namespace) -> dict:
         "force_regenerate": args.force_regenerate,
         "generations_path": str(gens_path),
         "prompt_mode": args.prompt_mode,
+        "language": args.language,
+        "library": args.library,
         "checkpoint_path": str(ckpt_path),
         "lower_score_is_watermarked": reverse,
         "threshold_mode": args.threshold_mode,

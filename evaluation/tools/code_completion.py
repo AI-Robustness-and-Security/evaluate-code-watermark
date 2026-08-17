@@ -44,9 +44,30 @@ MBPP_STOP_WORDS = [
     "\n<|/",
 ]
 
+# code-watermark lm_eval/tasks/ds1000.py
+DS1000_STOP_WORDS = [
+    "</code>",
+    "# SOLUTION END",
+]
+DS1000_SOLUTION_PREFIXES = [
+    "BEGIN SOLUTION\n<code>",
+    "# SOLUTION START",
+]
+
+# code-watermark LANGUAGE_TO_STOP_WORDS (CodeGeeX / MultiPL-E). cpp/java/js
+# have no string stops; truncation is brace-based remove_last_block.
+HUMANEVALPACK_LANGUAGES = ("cpp", "java", "js")
+HUMANEVALPACK_STOP_WORDS = {
+    "python": list(HUMANEVAL_STOP_WORDS),
+    "cpp": [],
+    "java": [],
+    "js": [],
+}
+
 _DATASET_STOP_WORDS = {
     "humaneval": HUMANEVAL_STOP_WORDS + HUMANEVAL_STOP_WORDS_EXTRA,
     "mbpp": MBPP_STOP_WORDS,
+    "ds1000": DS1000_STOP_WORDS,
 }
 
 
@@ -56,12 +77,20 @@ def normalize_dataset_name(dataset_name: str) -> str:
         return "humaneval"
     if key in ("mbpp",):
         return "mbpp"
+    if key.startswith("humanevalpack"):
+        return "humanevalpack"
+    if key.startswith("ds1000"):
+        return "ds1000"
     return key
 
 
-def stop_words_for(dataset_name: str) -> List[str]:
-    """Return stop strings for the dataset, or [] if unknown."""
-    return list(_DATASET_STOP_WORDS.get(normalize_dataset_name(dataset_name), []))
+def stop_words_for(dataset_name: str, language: Optional[str] = None) -> List[str]:
+    """Return stop strings for the dataset (and HumanEvalPack language), or []."""
+    name = normalize_dataset_name(dataset_name)
+    if name == "humanevalpack":
+        lang = (language or "").strip().lower()
+        return list(HUMANEVALPACK_STOP_WORDS.get(lang, []))
+    return list(_DATASET_STOP_WORDS.get(name, []))
 
 
 def format_generation_prompt(tokenizer, prompt: str, prompt_mode: str = PROMPT_MODE_COMPLETION) -> str:
@@ -131,6 +160,61 @@ def first_block(completion: str, stop_words: Sequence[str]) -> str:
     return re.split(pattern, completion)[0].rstrip()
 
 
+def strip_ds1000_solution_prefix(completion: str) -> str:
+    """Drop DS-1000 ``BEGIN SOLUTION`` / ``# SOLUTION START`` markers."""
+    text = completion
+    for start in DS1000_SOLUTION_PREFIXES:
+        text = text.split(start, 1)[-1]
+    return text
+
+
+def remove_last_block(code: str, language: str, stop_words: Optional[Sequence[str]] = None) -> str:
+    """Truncate at stop strings, then the first closed ``{…}`` chain.
+
+    Adapted from code-watermark ``HumanEvalPackGenerative.remove_last_block``
+    (CodeGeeX). Java starts with ``open_brackets=2`` (class + method).
+    """
+    text = code
+    for w in stop_words or []:
+        idx = text.find(w)
+        if idx != -1:
+            text = text[:idx]
+
+    lang = (language or "").strip().lower()
+    if lang == "python":
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            if len(line.strip()) > 0 and line[0] not in " \t":
+                return "\n".join(lines[:i])
+        return text
+    if lang not in ("java", "js", "go", "cpp", "rust"):
+        return text
+
+    open_brackets = 2 if lang == "java" else 1
+    cut = False
+    for i, ch in enumerate(text):
+        if ch == "{":
+            open_brackets += 1
+        elif ch == "}":
+            open_brackets -= 1
+        if open_brackets == 0:
+            text = text[: i + 1]
+            cut = True
+            break
+    if not cut:
+        if lang == "java":
+            main_pos = text.find("public static void main")
+            if main_pos != -1:
+                text = text[:main_pos] + "}"
+            if "}" in text:
+                text = text[: text.rfind("}")] + "}"
+            if text.count("{") - 1 == text.count("}"):
+                text += "\n}"
+        elif "}" in text:
+            text = text[: text.rfind("}")] + "}"
+    return text
+
+
 def truncate_at_dedent(completion: str) -> str:
     """HumanEval-only: cut before the next column-0 line after an indented body.
 
@@ -156,17 +240,23 @@ def truncate_at_dedent(completion: str) -> str:
     return "".join(out)
 
 
-def postprocess_completion(completion: str, dataset_name: str) -> str:
+def postprocess_completion(
+    completion: str,
+    dataset_name: str,
+    language: Optional[str] = None,
+) -> str:
     """
     Truncate a prompt-stripped completion at dataset stop words.
 
     HumanEval (code-watermark): ``_stop_at_stop_token``, then drop column-0
     tail after an indented body.
     MBPP (code-watermark): ``first_block`` via stop-word regex split.
+    HumanEvalPack cpp/java/js: empty string stops, then ``remove_last_block``.
+    DS-1000: drop SOLUTION prefixes, then split on ``</code>`` / ``# SOLUTION END``.
     Other datasets: return completion unchanged.
     """
     name = normalize_dataset_name(dataset_name)
-    stops = stop_words_for(name)
+    stops = stop_words_for(name, language=language)
     if not completion:
         return completion
     if name == "mbpp":
@@ -174,6 +264,19 @@ def postprocess_completion(completion: str, dataset_name: str) -> str:
     if name == "humaneval":
         text = stop_at_stop_token(completion, stops) if stops else completion
         return truncate_at_dedent(text)
+    if name == "humanevalpack":
+        lang = (language or "").strip().lower()
+        text = stop_at_stop_token(completion, stops) if stops else completion
+        if lang in HUMANEVALPACK_LANGUAGES or lang in ("go", "rust"):
+            return remove_last_block(text, lang, stop_words=())
+        if lang == "python":
+            return truncate_at_dedent(text)
+        return text
+    if name == "ds1000":
+        text = strip_ds1000_solution_prefix(completion)
+        for stop in stops:
+            text = text.split(stop)[0]
+        return text.strip()
     return completion
 
 
@@ -197,15 +300,18 @@ def build_stopping_criteria(
     prompt: str,
     dataset_name: str,
     *,
+    language: Optional[str] = None,
     add_special_tokens: bool = True,
 ) -> Optional[StoppingCriteriaList]:
     """Build HF stopping criteria for ``prompt`` + dataset, or None if no stops."""
-    stops = stop_words_for(dataset_name)
-    if not stops:
-        return None
+    stops = stop_words_for(dataset_name, language=language)
+    name = normalize_dataset_name(dataset_name)
     eof = list(stops)
     if getattr(tokenizer, "eos_token", None):
-        eof.append(tokenizer.eos_token)
+        if eof or name in ("humanevalpack", "ds1000", "humaneval", "mbpp"):
+            eof.append(tokenizer.eos_token)
+    if not eof:
+        return None
     prompt_len = tokenizer(
         prompt, return_tensors="pt", add_special_tokens=add_special_tokens
     )["input_ids"].shape[-1]
@@ -215,7 +321,9 @@ def build_stopping_criteria(
 
 
 @contextmanager
-def watermark_code_stopping(watermark, prompt: str, dataset_name: str):
+def watermark_code_stopping(
+    watermark, prompt: str, dataset_name: str, language: Optional[str] = None
+):
     """
     Temporarily install dataset stop criteria on ``watermark.config.gen_kwargs``.
 
@@ -228,7 +336,9 @@ def watermark_code_stopping(watermark, prompt: str, dataset_name: str):
         yield
         return
 
-    criteria = build_stopping_criteria(tokenizer, prompt, dataset_name)
+    criteria = build_stopping_criteria(
+        tokenizer, prompt, dataset_name, language=language
+    )
     if criteria is None:
         yield
         return
