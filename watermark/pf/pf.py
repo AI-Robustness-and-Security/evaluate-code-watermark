@@ -17,7 +17,7 @@
 # Description: Implementation of PF algorithm
 # ==============================================
 
-from typing import List
+from typing import List, Sequence, Tuple
 import torch
 import numpy as np
 from scipy.stats import gamma
@@ -25,6 +25,30 @@ from sympy.physics.units import temperature
 
 from ..base import BaseConfig, BaseWatermark, unscored_detection
 from utils.transformers_config import TransformersConfig
+
+
+def clip_prompt_ids(
+    prompt_tokens: Sequence[int],
+    max_new_tokens: int,
+    max_seq_len: int,
+) -> Tuple[List[int], int, bool]:
+    """Fit prompt ids into a ``max_seq_len`` buffer without growing it.
+
+    When the prompt already exceeds the buffer (MBPP 3-shot on Qwen can), keep
+    the **suffix** so the target task remains, and still reserve room for
+    ``max_new_tokens``. Returns ``(clipped_ids, total_len, was_clipped)``.
+    """
+    ids = list(prompt_tokens)
+    max_new = max(0, int(max_new_tokens))
+    cap = int(max_seq_len)
+    n = len(ids)
+    total_len = min(cap, n + max_new)
+    if n <= total_len:
+        return ids, total_len, False
+    keep = max(0, cap - max_new)
+    clipped = ids[-keep:] if keep else []
+    return clipped, min(cap, len(clipped) + max_new), True
+
 
 # PF algorithm configuration class
 class PFConfig(BaseConfig):
@@ -219,36 +243,56 @@ class PF(BaseWatermark):
         """Generate watermarked text using the PF algorithm."""
 
         prompt_tokens = self.config.generation_tokenizer.encode(prompt, add_special_tokens=False)
-        min_prompt_size = len(prompt_tokens)
-        total_len = min(self.config.max_seq_len, self.config.gen_kwargs["max_new_tokens"] + min_prompt_size)
+        max_new_tokens = int(self.config.gen_kwargs["max_new_tokens"])
+        prompt_ids, total_len, clipped = clip_prompt_ids(
+            prompt_tokens, max_new_tokens, self.config.max_seq_len
+        )
+        min_prompt_size = len(prompt_ids)
 
         tokens = torch.full((total_len,), self.utils.pad_id).to(self.config.generation_model.device).long()
-        tokens[: len(prompt_tokens)] = torch.tensor(prompt_tokens).long()
+        if min_prompt_size:
+            tokens[:min_prompt_size] = torch.tensor(
+                prompt_ids, dtype=torch.long, device=tokens.device
+            )
         input_text_mask = tokens != self.utils.pad_id
 
         start_pos = min_prompt_size
         prev_pos = 0
-        for cur_pos in range(start_pos, total_len):
-            outputs = self.config.generation_model.forward(
-                tokens[prev_pos:cur_pos].unsqueeze(0), use_cache=True,
-                past_key_values=outputs.past_key_values if prev_pos > 0 else None
-            )
-            ngram_tokens = tokens[cur_pos - self.config.ngram:cur_pos]
-            temperature = self.config.gen_kwargs.get("temperature", 0.9)
-            top_p = self.config.gen_kwargs.get("top_p", 1.0)
-            next_toks = self.utils.sample_next(outputs.logits[:, -1, :], ngram_tokens, temperature, top_p)
-            tokens[cur_pos] = torch.where(input_text_mask[cur_pos], tokens[cur_pos], next_toks)
-            prev_pos = cur_pos
+        # Token-by-token forward with KV cache must not build an autograd graph:
+        # without inference_mode, long prompts (e.g. HumanEvalPack java ~800 steps)
+        # retain every step's activations via past_key_values and OOM (~30 GiB).
+        with torch.inference_mode():
+            outputs = None
+            for cur_pos in range(start_pos, total_len):
+                outputs = self.config.generation_model.forward(
+                    tokens[prev_pos:cur_pos].unsqueeze(0), use_cache=True,
+                    past_key_values=outputs.past_key_values if outputs is not None else None
+                )
+                ngram_tokens = tokens[cur_pos - self.config.ngram:cur_pos]
+                temperature = self.config.gen_kwargs.get("temperature", 0.9)
+                top_p = self.config.gen_kwargs.get("top_p", 1.0)
+                next_toks = self.utils.sample_next(outputs.logits[:, -1, :], ngram_tokens, temperature, top_p)
+                tokens[cur_pos] = torch.where(input_text_mask[cur_pos], tokens[cur_pos], next_toks)
+                prev_pos = cur_pos
 
         tokens = tokens.tolist()
+        prompt_part = tokens[:min_prompt_size]
+        gen_part = tokens[min_prompt_size : min_prompt_size + max_new_tokens]
+        try:
+            gen_part = gen_part[: gen_part.index(self.utils.eos_id)]
+        except ValueError:
+            pass
 
-        tokens = tokens[: len(prompt_tokens) + self.config.gen_kwargs["max_new_tokens"]]
+        if clipped:
+            # Decode dropped the few-shot prefix. Reattach the original prompt so
+            # strip_prompt / finalize_completion still match gen_prompt.
+            return prompt + self.config.generation_tokenizer.decode(gen_part)
 
+        tokens = prompt_part + gen_part
         try:
             tokens = tokens[: tokens.index(self.utils.eos_id)]
         except ValueError:
             pass
-
         return self.config.generation_tokenizer.decode(tokens)
 
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
