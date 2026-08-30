@@ -60,6 +60,7 @@ from experiments.generation_cache import (
     dataset_filename_slug,
     model_slug,
     generate_or_load,
+    prompt_mode_filename_suffix,
 )
 
 CODE_EVAL_DATASETS = {"humaneval", "mbpp"}
@@ -206,10 +207,13 @@ def _pass1_judger_smoke(cache: Dict[str, Any], dataset=None) -> Dict[str, float]
 
 
 def _quality_json_name(args: argparse.Namespace) -> str:
+    """Align with generation-cache stems: algorithm, dataset slug, model, n_samples."""
     slug = dataset_filename_slug(args.dataset, args.language, args.library)
-    if slug == args.dataset:
-        return f"{args.algorithm}_{args.dataset}_pass.json"
-    return f"{args.algorithm}_{slug}_{model_slug(args.model)}_pass.json"
+    suffix = prompt_mode_filename_suffix(getattr(args, "prompt_mode", "completion"))
+    return (
+        f"{args.algorithm}_{slug}_{model_slug(args.model)}"
+        f"_n{args.n_samples}_pass{suffix}.json"
+    )
 
 
 def run_quality(args: argparse.Namespace) -> dict:

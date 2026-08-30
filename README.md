@@ -36,6 +36,18 @@ cd evaluate-code-watermark
 pip install -r requirements.txt
 ```
 
+**Tested Hugging Face stack** (versions installed in the project venv via `pip`):
+
+| Package | Version |
+|---|---|
+| `transformers` | 4.57.1 |
+| `datasets` | 4.4.1 |
+| `huggingface-hub` | 0.36.0 |
+
+`requirements.txt` lists unpinned top-level deps; pin the trio above if you need
+reproducibility across machines. `evaluate.load("code_eval")` and OctoPack also
+pull in additional packages at runtime.
+
 **EXPEdit / ITSEdit:** build Cython extensions once if `levenshtein` import fails. From each method’s `cython_files/` directory, run:
 
 ```bash
@@ -187,10 +199,11 @@ python -m experiments.run_quality \
   --from_huggingface --n_samples 20 --pass_k 1 10
 ```
 
-Quality JSON under `outputs/quality/`: HumanEval/MBPP stay
-`{algorithm}_{dataset}_pass.json`. HumanEvalPack/DS-1000 use
-`{algorithm}_{slug}_{model}_pass.json` (slug includes `-{language}` or
-`-{library}`). Same `--language` / `--library` flags apply to
+Quality JSON under `outputs/quality/`:
+`{algorithm}_{dataset_slug}_{model_slug}_n{n_samples}_pass.json`
+(e.g. `SynthID_humaneval_Qwen2.5-Coder-7B_n20_pass.json`;
+HumanEvalPack/DS-1000 slugs include `-{language}` or `-{library}`).
+Same `--language` / `--library` flags apply to
 `run_detectability` / `run_detectability_ckpt`.
 
 **Detectability** (generate-on-miss / reuse the same cache; scores
@@ -358,6 +371,73 @@ Outputs: `outputs/generations/`, `outputs/quality/`, `outputs/detectability/{cle
 
 **RQ map:** RQ1 quality (Pass@k) · RQ2 detectability (+ robustness / GoF) · RQ3 mechanism · RQ4 practicality.
 
+## Scripts (`scripts/`)
+
+Shell helpers for batch RQ2 generation+detection and for re-scoring existing caches.
+Run from `evaluate-code-watermark/`. Extra CLI flags are forwarded to the underlying
+`python -m experiments.*` call (e.g. `--dtype float32`).
+
+### Checkpointed detectability batches (`run_detectability_ckpt`)
+
+Resume-safe: re-run the same script after a crash; completed units in
+`outputs/detect_ckpt/*.jsonl` are skipped. Do **not** pass `--force_regenerate`
+unless you intend to wipe progress.
+
+| Script | Algorithm | Typical matrix |
+|---|---|---|
+| `run_synthid_ckpt_batch.sh` | SynthID | HumanEval, MBPP, HumanEvalPack (java/cpp/js), DS-1000 numpy × Qwen / OpenCoder / StarCoder2 |
+| `run_pf_ckpt_batch.sh` | PF | Same |
+| `run_unbiased_ckpt_batch.sh` | Unbiased | Same |
+| `run_expedit_ckpt_batch.sh` | EXPEdit | Same (EXPEdit/ITSEdit detectors can be slow) |
+
+Each job logs to `outputs/logs/{label}.log` and, on completion, writes the shared
+`outputs/generations/{algorithm}_{slug}_{model}_n{n_samples}.json` cache.
+
+### Re-score existing generation caches
+
+Use these when `outputs/generations/` already has WM/unWM samples and you only
+need RQ1 or RQ2 metrics (no regeneration).
+
+**Detectability** — `run_detectability_from_generations.sh`
+
+- Scans `outputs/generations/` (default algorithms: `PF Unbiased KGW SWEET`; set
+  `ALGORITHMS=""` to process every `*.json` cache).
+- Calls `experiments.run_detectability` with `--generations_path`, `--reuse_generations`,
+  `--detect_sample_index 0`, `--rule target_fpr --target_fpr 0.01`.
+- `SKIP_EXISTING=1` skips when the matching file under `outputs/detectability/clean/` exists.
+
+```bash
+bash scripts/run_detectability_from_generations.sh
+ALGORITHMS="KGW SWEET" SKIP_EXISTING=1 bash scripts/run_detectability_from_generations.sh
+```
+
+**Pass@k quality** — `run_quality_from_generations.sh`
+
+- Scans all `outputs/generations/*.json` caches (optional `ALGORITHMS` filter).
+- Sets `HF_ALLOW_CODE_EVAL=1` and calls `experiments.run_quality` with `--pass_k 1 10`
+  (override via `PASS_K="1 10"`).
+- Skips non-cache files: misnamed detect_ckpt artifacts (`*_n*_m*.json` or JSONL
+  checkpoint lines in `generations/`). Finish `run_detectability_ckpt` to produce a
+  proper `{algorithm}_{slug}_{model}_n{n_samples}.json` before running quality.
+- `SKIP_EXISTING=1` skips when the matching `outputs/quality/*_pass.json` exists.
+
+```bash
+bash scripts/run_quality_from_generations.sh
+SKIP_EXISTING=1 bash scripts/run_quality_from_generations.sh
+```
+
+### Offline cache repair
+
+`postprocess_generations_cache.py` — stop-truncate an existing generations JSON
+in place (see Pass@k section above). Invoked as
+`python -m scripts.postprocess_generations_cache`.
+
+### Paper tables
+
+`tables/detectability_clean.tex` — LaTeX detectability tables (AUROC / TPR@1%FPR)
+from `outputs/detectability/clean/`, grouped by Distortionary (KGW, SWEET) vs
+Non-Distortionary (SynthID, PF, Unbiased) categories.
+
 ## Smoke tests
 
 ```bash
@@ -374,10 +454,33 @@ python -m unittest \
 - `detection/gof/` — GoF `detect_utils`, Irwin–Hall PIT, `GoFDetector` adapter
 - `evaluation/` — datasets, pipelines, `pass_at_k`, `code_completion`, editors/analyzers
 - `experiments/` — `generation_cache.py`, `run_generate.py`, RQ runners
-- `scripts/` — offline cache postprocess (`postprocess_generations_cache`)
+- `scripts/` — batch `run_*_ckpt_batch.sh`, `run_*_from_generations.sh`, `postprocess_generations_cache`
+- `tables/` — LaTeX result tables (e.g. `detectability_clean.tex`)
 - `visualize/`, `font/` — MarkLLM visualization assets
 - `config/` — per-algorithm JSON configs
 - `dataset/` — HumanEval/MBPP JSONL; HumanEvalPack/DS-1000 downloaded locally (gitignored)
+
+## Recent additions (scripts & naming)
+
+| Item | Role |
+|---|---|
+| `scripts/run_synthid_ckpt_batch.sh` | Batch `run_detectability_ckpt` for SynthID across datasets/models |
+| `scripts/run_pf_ckpt_batch.sh` | Same for PF |
+| `scripts/run_unbiased_ckpt_batch.sh` | Same for Unbiased |
+| `scripts/run_expedit_ckpt_batch.sh` | Same for EXPEdit |
+| `scripts/run_detectability_from_generations.sh` | RQ2 detect on existing `outputs/generations/` caches |
+| `scripts/run_quality_from_generations.sh` | RQ1 Pass@k on existing caches; skips misnamed ckpt JSONL |
+| `tables/detectability_clean.tex` | Paper-ready detectability tables from `outputs/detectability/clean/` |
+
+**Naming / behavior tweaks**
+
+- **Quality JSON** — `outputs/quality/{algorithm}_{dataset_slug}_{model_slug}_n{n_samples}_pass.json`
+  (always includes model slug so the same algorithm+dataset with different LMs do not overwrite).
+- **PF generation** — `generate_watermarked_text` runs under `torch.inference_mode()` so long
+  HumanEvalPack prompts do not OOM from autograd retaining KV-cache graphs.
+- **Pruned MarkLLM fork** — seven watermark algorithms (SynthID, Unbiased, EXPEdit, ITSEdit, PF,
+  KGW, SWEET); removed unused text-only datasets and methods. Restored `visualize/`, `font/`,
+  `requirements.txt` from upstream MarkLLM.
 
 ## Changes since `648a1d9` (Update json naming in detectability.clean path)
 
@@ -394,6 +497,13 @@ JSONL, the DS-1000 zip/tree, or rebuilt Cython `levenshtein.c`.
 | `evaluation/tools/humanevalpack_eval.py` | OctoPack language map, cpp/java program tweaks, timeouts/workers |
 | `evaluation/tools/ds1000_harness.py` | HKUNLP zip download + completion-mode problem load |
 | `scripts/postprocess_generations_cache.py` | Offline stop-truncate an existing `outputs/generations/` JSON (avoid regenerating) |
+| `scripts/run_synthid_ckpt_batch.sh` | Batch SynthID `run_detectability_ckpt` jobs |
+| `scripts/run_pf_ckpt_batch.sh` | Batch PF ckpt jobs |
+| `scripts/run_unbiased_ckpt_batch.sh` | Batch Unbiased ckpt jobs |
+| `scripts/run_expedit_ckpt_batch.sh` | Batch EXPEdit ckpt jobs |
+| `scripts/run_detectability_from_generations.sh` | Batch RQ2 detect from existing generation caches |
+| `scripts/run_quality_from_generations.sh` | Batch RQ1 Pass@k from existing generation caches |
+| `tables/detectability_clean.tex` | LaTeX detectability result tables |
 | `scripts/__init__.py` | Package marker so `python -m scripts.postprocess_generations_cache` works |
 | `test/test_code_completion.py` | Stop-cut / nested-`if` / column-0 helper tests |
 | `test/test_detect_short_sequence.py` | Skip contract for KGW/SWEET/Unbiased/PF/EXPEdit/ITSEdit when too short |
@@ -406,7 +516,8 @@ JSONL, the DS-1000 zip/tree, or rebuilt Cython `levenshtein.c`.
 | `experiments/generation_cache.py` | Stop-truncated cache; `--prompt_mode` wrap; language/library in filenames |
 | `experiments/run_detectability.py` | `--threshold_mode`; ROC TPR@FPR; skip `invalid`; detect JSON includes model + language/library |
 | `experiments/run_detectability_ckpt.py` | Same detect / skip / threshold logic; language-aware ckpt names |
-| `experiments/run_quality.py` | `code_eval` (HE/MBPP), OctoPack (HEP), HKUNLP `problem.test` + Chen (DS-1000) |
+| `experiments/run_quality.py` | `code_eval` (HE/MBPP), OctoPack (HEP), HKUNLP `problem.test` + Chen (DS-1000); quality JSON includes model slug |
+| `watermark/pf/pf.py` | `torch.inference_mode()` in token loop (fixes GPU OOM on long prompts) |
 | `evaluation/dataset.py` | HEP requires `--language {cpp,java,js}`; DS-1000 loads HKUNLP zip not HF JSONL |
 | `evaluation/tools/pass_at_k.py` | `assemble_program`: HEP stub+body; DS-1000 `task + completion.strip()` |
 | `evaluation/tools/text_quality_analyzer.py` | `DS1000Judger` via HKUNLP `problem.test` (no longer a stub) |
