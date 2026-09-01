@@ -95,7 +95,8 @@ def assemble_program(reference: dict, completion: str) -> str:
 
     HumanEval/MBPP: ``full_program_from_completion`` (newline-safe join).
     HumanEvalPack: ``task.rstrip() + completion`` (code-watermark synthesize).
-    DS-1000: ``task + completion.strip()`` (prompt + insertion at eval time).
+    DS-1000: ``task + completion.strip()`` for display only; Pass@k grading calls
+    ``problem.test(completion)`` (HKUNLP inserts at ``[insert]`` in code_context).
     """
     mode = reference.get("eval_mode", "humaneval_check")
     task = reference.get("task", "")

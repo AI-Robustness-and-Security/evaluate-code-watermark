@@ -190,12 +190,12 @@ class TestDatasetContracts(unittest.TestCase):
                     ds.get_prompt(0).startswith(golden["instruction"].strip())
                 )
 
-    def test_ds1000_judger_uses_assembled_program(self):
+    def test_ds1000_judger_passes_completion_only(self):
         from evaluation.tools.text_quality_analyzer import DS1000Judger
 
         class _FakeProblem:
             def test(self, gen):
-                return gen == "PRE\nans = 1"
+                return gen == "ans = 1"
 
         judger = DS1000Judger({"R": _FakeProblem()})
         ref = {
@@ -205,6 +205,27 @@ class TestDatasetContracts(unittest.TestCase):
         }
         self.assertEqual(judger.analyze("  ans = 1  ", ref), 1)
         self.assertEqual(judger.analyze("nope", ref), 0)
+
+    def test_ds1000_judger_restores_cwd_after_test_failure(self):
+        import os
+        import tempfile
+
+        from evaluation.tools.text_quality_analyzer import DS1000Judger
+
+        class _ChdirAndRaise:
+            def test(self, _gen):
+                os.chdir(tempfile.gettempdir())
+                raise RuntimeError("harness failure")
+
+        judger = DS1000Judger({"R": _ChdirAndRaise()})
+        ref = {
+            "eval_mode": "ds1000_harness",
+            "task": "PRE\n",
+            "reference_code": "R",
+        }
+        cwd_before = os.getcwd()
+        self.assertEqual(judger.analyze("x", ref), 0)
+        self.assertEqual(os.getcwd(), cwd_before)
 
     def test_ds1000_rejects_jsonl_data_source(self):
         with tempfile.TemporaryDirectory() as tmp:

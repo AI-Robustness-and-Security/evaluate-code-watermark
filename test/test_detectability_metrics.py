@@ -268,7 +268,12 @@ class TestDs1000Canonicalize(unittest.TestCase):
 
 class TestOctopackPrep(unittest.TestCase):
     def test_cpp_strips_main_and_adds_includes(self):
-        from evaluation.tools.humanevalpack_eval import prepare_octopack_programs
+        from evaluation.tools.humanevalpack_eval import (
+            IMPORT_HELPER_CPP,
+            prepare_octopack_programs,
+        )
+
+        self.assertNotIn("boost/any.hpp", "\n".join(IMPORT_HELPER_CPP))
 
         prog = "int add(int a, int b) { return a + b; }\nint main() { return 0; }\n"
         out = prepare_octopack_programs([prog], "cpp")[0]

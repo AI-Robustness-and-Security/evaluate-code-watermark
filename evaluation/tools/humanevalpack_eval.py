@@ -39,7 +39,6 @@ IMPORT_HELPER_CPP = [
     "#include<stack>",
     "#include<list>",
     "#include<deque>",
-    "#include<boost/any.hpp>",
     "#include<string>",
     "#include<climits>",
     "#include<cstring>",

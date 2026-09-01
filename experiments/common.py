@@ -350,14 +350,22 @@ def load_watermark(
     )
 
 
+def resolve_project_path(path: str | Path) -> Path:
+    """Resolve relative paths against the project root (stable if cwd changes)."""
+    p = Path(path)
+    if not p.is_absolute():
+        p = project_root() / p
+    return p
+
+
 def ensure_output_dir(path: str | Path) -> Path:
-    out = Path(path)
+    out = resolve_project_path(path)
     out.mkdir(parents=True, exist_ok=True)
     return out
 
 
 def write_json(path: str | Path, payload) -> Path:
-    path = Path(path)
+    path = resolve_project_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, default=str)

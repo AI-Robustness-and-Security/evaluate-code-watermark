@@ -18,6 +18,7 @@
 # =======================================================
 
 import math
+import os
 import torch
 import sacrebleu
 
@@ -322,14 +323,16 @@ class PassOrNotJudger(ReferencedTextQualityAnalyzer):
 
 
 class DS1000Judger(ReferencedTextQualityAnalyzer):
-    """Grade a DS-1000 completion via HKUNLP ``problem.test(prompt + completion)``."""
+    """Grade a DS-1000 completion via HKUNLP ``problem.test(completion)``.
+
+    The official harness inserts *only* the generated snippet at ``[insert]`` in
+    ``code_context.txt``; it does not take the full natural-language prompt.
+    """
 
     def __init__(self, problem_by_reference=None) -> None:
         self.problem_by_reference = problem_by_reference or {}
 
     def analyze(self, text: str, reference: dict):
-        from evaluation.tools.pass_at_k import assemble_program
-
         ref_code = reference.get("reference_code")
         problem = self.problem_by_reference.get(ref_code)
         if problem is None:
@@ -337,11 +340,18 @@ class DS1000Judger(ReferencedTextQualityAnalyzer):
                 f"No DS-1000 problem for reference_code={ref_code!r} "
                 f"(task_id={reference.get('task_id')}, library={reference.get('library')})."
             )
-        program = assemble_program(reference, text)
+        completion = (text or "").strip()
+        cwd = os.getcwd()
         try:
-            return 1 if problem.test(program) else 0
-        except BaseException:
-            return 0 
+            try:
+                return 1 if problem.test(completion) else 0
+            except BaseException:
+                return 0
+        finally:
+            try:
+                os.chdir(cwd)
+            except OSError:
+                pass
 
 class GPTTextDiscriminator(ExternalDiscriminatorTextQualityAnalyzer):
     """GPT text discriminator for text quality analysis."""
