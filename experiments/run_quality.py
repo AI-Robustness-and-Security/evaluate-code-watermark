@@ -33,6 +33,7 @@ import numpy as np
 import torch
 
 from evaluation.tools.code_completion import postprocess_completion
+from evaluation.tools.cpp_exec import compute_cpp_pass_at_k
 from evaluation.tools.humanevalpack_eval import (
     LANGUAGE_TO_NUM_WORKERS,
     LANGUAGE_TO_TIMEOUT,
@@ -136,8 +137,21 @@ def _run_octopack(
     from evaluate import load
 
     lang = (language or "").strip().lower()
-    metric = load("Muennighoff/code_eval_octopack")
     prepared = prepare_octopack_predictions(predictions, lang)
+
+    if lang == "cpp":
+        # OctoPack's C++ path runs binaries with no rlimits and orphans them on
+        # timeout; generated code with unsigned-underflow loop bounds can then
+        # exhaust host memory. Use the sandboxed runner instead.
+        results, pass_info = compute_cpp_pass_at_k(
+            prepared,
+            references,
+            k=pass_k,
+            num_workers=LANGUAGE_TO_NUM_WORKERS.get(lang, 4),
+        )
+        return {"results": results, "pass_info": pass_info}
+
+    metric = load("Muennighoff/code_eval_octopack")
     kwargs = {
         "references": references,
         "predictions": prepared,
@@ -326,8 +340,10 @@ def run_quality(args: argparse.Namespace) -> dict:
         payload["watermarked"] = wm_eval["results"]
         payload["unwatermarked"] = unwm_eval["results"]
         payload["notes"] = (
-            "Unbiased Pass@k via evaluate.load('Muennighoff/code_eval_octopack'). "
-            "Needs g++ / javac / node depending on --language. "
+            "Unbiased Pass@k via evaluate.load('Muennighoff/code_eval_octopack') "
+            "for java/js; C++ uses the sandboxed runner in "
+            "evaluation/tools/cpp_exec.py (rlimits + process-group kill). "
+            "Needs g++ with libssl-dev / javac / node depending on --language. "
             "Detect still uses prompt-stripped completions only."
         )
     elif args.dataset in DS1000_DATASETS:

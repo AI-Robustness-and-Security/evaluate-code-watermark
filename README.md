@@ -68,6 +68,68 @@ Do not commit local `setup.py` path edits unless you intend to change the defaul
 
 **GoF:** needs `numpy` and `scipy` (listed in `requirements.txt`).
 
+**HumanEvalPack Pass@k (system packages):** RQ1 quality for
+`--dataset humanevalpack` uses Hugging Face
+`Muennighoff/code_eval_octopack`, which **compiles and runs** solutions on the
+host. `pip install` is not enough — install the toolchain inside your
+environment (Docker image, VM, or host) before running `run_quality`:
+
+| Language | `--language` | Required packages (Debian/Ubuntu) | Used by |
+|---|---|---|---|
+| C++ | `cpp` | `g++` (`build-essential`) **and** `libssl-dev` | OctoPack runs `g++ … -lcrypto -lssl`; without OpenSSL dev libs every C++ job fails to link and Pass@k stays **0** even when plain `g++` works |
+| Java | `java` | `default-jdk` (`javac` + `java` on `PATH`) | OctoPack compiles `Main.java` and runs `java Main` |
+| JavaScript | `js` | `nodejs` (`node` on `PATH`) | OctoPack runs `node test.js` |
+
+```bash
+# Debian / Ubuntu (run inside the container or VM where you evaluate)
+sudo apt-get update
+sudo apt-get install -y build-essential libssl-dev default-jdk nodejs
+
+# Quick sanity check
+g++ --version && javac -version && java -version && node --version
+```
+
+HumanEval / MBPP Pass@k use Python `code_eval` only (no `g++`/`javac`/`node`).
+DS-1000 uses HKUNLP `problem.test` (Python subprocess). These HumanEvalPack
+deps are **not** required for RQ2 detectability (detection scores completion
+text only).
+
+**Note:** Our OctoPack C++ prep (`evaluation/tools/humanevalpack_eval.py`) does
+**not** include `boost/any.hpp` (Boost is optional and often missing in minimal
+images). The OpenSSL linker flags come from upstream OctoPack itself.
+
+### C++ runs in a sandbox (`evaluation/tools/cpp_exec.py`)
+
+C++ Pass@k does **not** use OctoPack's `unsafe_execute_cpp`. That function runs
+model-generated binaries with no resource limits and, on timeout, kills only its
+Python wrapper — the compiled binary is a grandchild process, so it survives as
+an orphan. Generated C++ frequently contains unsigned underflow in loop bounds
+(`for (i = 0; i < v.size() - 2; i++)` on a short vector) or plain infinite
+loops, so those orphans accumulate and can exhaust host RAM and CPU. A full
+`humanevalpack-cpp` run compiles and executes ~6.5k binaries, which is enough to
+trigger the OOM killer and take down unrelated desktop applications.
+
+`compute_cpp_pass_at_k` replaces it. Each program is compiled to its own temp
+directory and executed in its **own process group** under explicit rlimits, and
+the entire group is SIGKILLed on timeout. Paths are absolute, so nothing
+`chdir`s the shared interpreter from a worker thread.
+
+| Env var | Default | Limit |
+|---|---|---|
+| `HEP_CPP_MEMORY_GB` | `2` | Address space (`RLIMIT_AS`) |
+| `HEP_CPP_CPU_SECONDS` | `10` | CPU time (`RLIMIT_CPU`) |
+| `HEP_CPP_WALL_SECONDS` | `15` | Wall clock before the process group is killed |
+| `HEP_CPP_COMPILE_SECONDS` | `60` | `g++` timeout |
+| `HEP_CPP_OUTPUT_BYTES` | `1048576` | Captured stdout/stderr (`RLIMIT_FSIZE`) |
+
+Defaults are far above what a correct HumanEvalPack solution needs; they only
+bound runaway generations. Limits are applied with `prlimit` when available and
+fall back to `resource.setrlimit`. If `g++` cannot link `-lcrypto`/`-lssl` the
+runner raises `MissingCppToolchain` instead of silently scoring every program as
+failed and reporting Pass@k = 0.
+
+Java and JS still use upstream OctoPack.
+
 ## SynthID: continuous vs discrete g-values
 
 Default [`config/SynthID.json`](config/SynthID.json) uses **continuous** SynthID (`"g_distribution": "uniform"`): U[0,1] g-values per tournament layer, matching the GoF paper. This path is memory-heavy on large vocabs; the implementation chunks the lower-g probability sum, and model loading defaults to **`--dtype bfloat16`** on GPU so a 7B model fits with continuous SynthID on ~32GB cards.
@@ -179,7 +241,8 @@ python -m experiments.run_generate \
 **Quality — unbiased Pass@k** (Chen et al. Fig. 3):
 
 HumanEval / MBPP use HF `code_eval`. HumanEvalPack (cpp/java/js) uses
-`Muennighoff/code_eval_octopack` (`g++` / `javac` / Node). DS-1000 uses
+`Muennighoff/code_eval_octopack` — see **Install → HumanEvalPack Pass@k (system
+packages)** for `g++`, `libssl-dev`, JDK, and Node. DS-1000 uses
 HKUNLP `problem.test` + the same Chen estimator. Set `HF_ALLOW_CODE_EVAL=1`.
 
 ```bash
@@ -352,7 +415,7 @@ Prompts and references follow [code-watermark](../code-watermark) `lm_eval` task
 
 Run from `evaluate-code-watermark/`.
 
-Shared flags include: `--algorithm`, `--dataset`, `--model`, `--dtype` (default `bfloat16`), `--prompt_mode {completion,instruct}` (default `completion`), `--language {cpp,java,js}` (required for HumanEvalPack), `--library` (optional DS-1000 filter), `--n_samples`, `--pass_k`, `--temperature`, `--seed`, `--reuse_generations` / `--force_regenerate`, `--generations_path`, `--detect_sample_index` (RQ2: score the `i`-th sample per prompt when `n_samples > 1`), `--from_huggingface`, `--mbpp_zero_shot`, … Device/dtype are independent of `--detector native` vs `gof`. HumanEvalPack Pass@k needs `g++` / `javac` / Node depending on language.
+Shared flags include: `--algorithm`, `--dataset`, `--model`, `--dtype` (default `bfloat16`), `--prompt_mode {completion,instruct}` (default `completion`), `--language {cpp,java,js}` (required for HumanEvalPack), `--library` (optional DS-1000 filter), `--n_samples`, `--pass_k`, `--temperature`, `--seed`, `--reuse_generations` / `--force_regenerate`, `--generations_path`, `--detect_sample_index` (RQ2: score the `i`-th sample per prompt when `n_samples > 1`), `--from_huggingface`, `--mbpp_zero_shot`, … Device/dtype are independent of `--detector native` vs `gof`. HumanEvalPack Pass@k needs system packages per **Install** (`g++` + `libssl-dev` for C++; JDK for Java; Node for JS).
 
 ```bash
 # RQ3 — length / entropy vs detection
@@ -495,6 +558,7 @@ JSONL, the DS-1000 zip/tree, or rebuilt Cython `levenshtein.c`.
 |---|---|
 | `evaluation/tools/code_completion.py` | HumanEval/MBPP stop lists, HEP `remove_last_block`, Java `main`/`Main` strip, DS-1000 SOLUTION prefix/stops, chat-template `format_generation_prompt` |
 | `evaluation/tools/humanevalpack_eval.py` | OctoPack language map, cpp/java program tweaks, timeouts/workers |
+| `evaluation/tools/cpp_exec.py` | Sandboxed C++ Pass@k runner (rlimits, process-group kill, toolchain guard) |
 | `evaluation/tools/ds1000_harness.py` | HKUNLP zip download + completion-mode problem load |
 | `scripts/postprocess_generations_cache.py` | Offline stop-truncate an existing `outputs/generations/` JSON (avoid regenerating) |
 | `scripts/run_synthid_ckpt_batch.sh` | Batch SynthID `run_detectability_ckpt` jobs |
@@ -516,7 +580,7 @@ JSONL, the DS-1000 zip/tree, or rebuilt Cython `levenshtein.c`.
 | `experiments/generation_cache.py` | Stop-truncated cache; `--prompt_mode` wrap; language/library in filenames |
 | `experiments/run_detectability.py` | `--threshold_mode`; ROC TPR@FPR; skip `invalid`; detect JSON includes model + language/library |
 | `experiments/run_detectability_ckpt.py` | Same detect / skip / threshold logic; language-aware ckpt names |
-| `experiments/run_quality.py` | `code_eval` (HE/MBPP), OctoPack (HEP), HKUNLP `problem.test` + Chen (DS-1000); quality JSON includes model slug |
+| `experiments/run_quality.py` | `code_eval` (HE/MBPP), OctoPack java/js + sandboxed C++ runner (HEP), HKUNLP `problem.test` + Chen (DS-1000); quality JSON includes model slug |
 | `watermark/pf/pf.py` | `torch.inference_mode()` in token loop (fixes GPU OOM on long prompts) |
 | `evaluation/dataset.py` | HEP requires `--language {cpp,java,js}`; DS-1000 loads HKUNLP zip not HF JSONL |
 | `evaluation/tools/pass_at_k.py` | `assemble_program`: HEP stub+body; DS-1000 `task + completion.strip()` |
