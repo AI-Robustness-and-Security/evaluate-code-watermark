@@ -35,8 +35,14 @@ class WatermarkWithGoFDetection:
     def generate_watermarked_text(self, prompt: str, *args, **kwargs) -> str:
         return self._watermark.generate_watermarked_text(prompt, *args, **kwargs)
 
+    def generate_watermarked_batch(self, prompt: str, n_samples: int = 1, *args, **kwargs):
+        return self._watermark.generate_watermarked_batch(prompt, n_samples, *args, **kwargs)
+
     def generate_unwatermarked_text(self, prompt: str, *args, **kwargs) -> str:
         return self._watermark.generate_unwatermarked_text(prompt, *args, **kwargs)
+
+    def generate_unwatermarked_batch(self, prompt: str, n_samples: int = 1, *args, **kwargs):
+        return self._watermark.generate_unwatermarked_batch(prompt, n_samples, *args, **kwargs)
 
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
         # Skip short texts at detection time (no exception). Window is

@@ -11,6 +11,8 @@ from typing import Iterable, List, Optional, Sequence
 
 from transformers import StoppingCriteria, StoppingCriteriaList
 
+from utils.transformers_config import decode_vocab_size
+
 PROMPT_MODE_COMPLETION = "completion"
 PROMPT_MODE_INSTRUCT = "instruct"
 PROMPT_MODES = (PROMPT_MODE_COMPLETION, PROMPT_MODE_INSTRUCT)
@@ -321,7 +323,14 @@ class EndOfFunctionCriteria(StoppingCriteria):
         self.tokenizer = tokenizer
 
     def __call__(self, input_ids, scores, **kwargs) -> bool:
-        decoded = self.tokenizer.batch_decode(input_ids[:, self.start_length :])
+        gen_ids = input_ids[:, self.start_length :]
+        cutoff = decode_vocab_size(self.tokenizer)
+        if cutoff is not None:
+            pad_id = self.tokenizer.pad_token_id
+            if pad_id is None:
+                pad_id = 0
+            gen_ids = gen_ids.masked_fill(gen_ids >= cutoff, pad_id)
+        decoded = self.tokenizer.batch_decode(gen_ids)
         return all(
             any(stop in text for stop in self.eof_strings) for text in decoded
         )

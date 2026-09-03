@@ -249,5 +249,27 @@ class TestPromptMode(unittest.TestCase):
         self.assertTrue(str(path).endswith("SynthID_humaneval_Qwen_n20_instruct.json"))
 
 
+class _RaisingTokenizer:
+    pad_token_id = 0
+    vocab_size = 10
+
+    def batch_decode(self, ids):
+        for row in ids:
+            for token_id in row.tolist():
+                if token_id >= self.vocab_size:
+                    raise IndexError("OUT_OF_RANGE: piece id is out of range.")
+        return ["\ndef"] * len(ids)
+
+
+class TestEndOfFunctionCriteria(unittest.TestCase):
+    def test_padded_token_ids_do_not_crash_decode(self):
+        import torch
+        from evaluation.tools.code_completion import EndOfFunctionCriteria
+
+        criteria = EndOfFunctionCriteria(0, ["\ndef"], _RaisingTokenizer())
+        input_ids = torch.tensor([[1, 2, 99, 100]])
+        self.assertTrue(bool(criteria(input_ids, None)))
+
+
 if __name__ == "__main__":
     unittest.main()

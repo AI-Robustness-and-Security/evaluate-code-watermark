@@ -67,6 +67,7 @@ def time_algorithm(args: argparse.Namespace, algorithm: str) -> dict:
         device=args.device,
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
+        top_p=args.top_p,
         dtype=args.dtype,
     )
     watermark = load_watermark(algorithm, transformers_config, args.config_path)

@@ -166,6 +166,21 @@ def add_shared_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="Sampling temperature for generation (code-watermark eval default 0.2).",
     )
     parser.add_argument(
+        "--top_p",
+        type=float,
+        default=0.95,
+        help="Nucleus sampling top_p (code-watermark eval default 0.95).",
+    )
+    parser.add_argument(
+        "--gen_batch_size",
+        type=int,
+        default=None,
+        help=(
+            "Sequences per generate() call (num_return_sequences). Defaults to "
+            "--n_samples; lower it for 7B models if generation OOMs."
+        ),
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=42,
@@ -297,6 +312,7 @@ def load_code_model(
     device: Optional[str] = None,
     max_new_tokens: int = 200,
     temperature: float = 0.2,
+    top_p: float = 0.95,
     do_sample: bool = True,
     dtype: Optional[str] = None,
 ) -> TransformersConfig:
@@ -320,6 +336,11 @@ def load_code_model(
     ).to(device)
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
+    if tokenizer.pad_token_id is not None:
+        model.config.pad_token_id = tokenizer.pad_token_id
+        generation_config = getattr(model, "generation_config", None)
+        if generation_config is not None:
+            generation_config.pad_token_id = tokenizer.pad_token_id
     return TransformersConfig(
         model=model,
         tokenizer=tokenizer,
@@ -331,6 +352,8 @@ def load_code_model(
         max_new_tokens=max_new_tokens,
         do_sample=do_sample,
         temperature=temperature,
+        top_p=top_p,
+        pad_token_id=tokenizer.pad_token_id,
     )
 
 

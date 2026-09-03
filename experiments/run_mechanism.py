@@ -73,6 +73,7 @@ def run_mechanism(args: argparse.Namespace) -> dict:
         device=args.device,
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
+        top_p=args.top_p,
         dtype=args.dtype,
     )
     watermark = load_watermark(args.algorithm, transformers_config, args.config_path)

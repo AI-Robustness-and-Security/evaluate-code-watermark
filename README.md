@@ -233,8 +233,50 @@ generation:
 ```bash
 python -m experiments.run_generate \
   --algorithm KGW --dataset humaneval --model bigcode/starcoder2-7b \
-  --n_samples 20 --max_samples 20 --temperature 0.2 --seed 42
+  --n_samples 20 --max_samples 20 --temperature 0.2 --top_p 0.95 --seed 42
 ```
+
+### Batched sampling, per-sample keys, cache version 2
+
+The `n_samples` completions for a prompt come from one `generate` call with
+`num_return_sequences`, split into chunks of `--gen_batch_size` (default:
+`--n_samples`; lower it if a 7B model OOMs). Alongside the speed-up, this is
+where each sequence gets its own watermark key.
+
+PF, EXPEdit, and Unbiased(delta) are deterministic given a key: they replace
+the sampling randomness with keyed pseudorandomness, so drawing 20 samples
+under one key returns 20 byte-identical completions and Pass@10 collapses onto
+Pass@1. Every watermark is now a `LogitsProcessor`, and those three draw a
+fresh key offset per sequence in `preprocess(batch_size)`.
+
+PF and Unbiased score against a fixed key, so their offsets are stored as
+`tasks[].watermarked_key_offsets` and `run_detectability` re-keys per sample
+before scoring. EXPEdit's detector minimises over every cyclic alignment of its
+key matrix, so it recovers the offset by search and records nothing.
+
+A processor that returns a one-hot (PF, EXPEdit, Unbiased-delta) must apply
+temperature and top-p **itself**: HF appends its warpers after custom logits
+processors, and `-inf / T` is still `-inf`. Those three therefore build their
+own warpers from `TransformersConfig.temperature` / `.top_p`. SynthID and
+KGW/SWEET keep full support and let HF warp once. `Unbiased.score_sequence`
+applies the same warpers before reweighting, so detection scores the
+distribution generation actually sampled from.
+
+Caches carry `meta.cache_version`. `generate_or_load` rejects version 1 —
+those predate batching, so PF/Unbiased samples are identical, there is no
+`top_p`, and Unbiased/EXPEdit effectively sampled at T=1.0 while the baseline
+used 0.2. Rebuild them with:
+
+```bash
+bash scripts/regenerate_generations.sh          # DRY_RUN=1 to preview
+python scripts/report_generation_diversity.py   # distinct completions per task
+```
+
+`regenerate_generations.sh` takes its job list from the caches on disk, copies
+each to `outputs/generations_v1/` before overwriting, and skips anything
+already at version 2, so it is resumable. Rerun
+`run_quality_from_generations.sh` and `run_detectability_from_generations.sh`
+afterwards.
 
 `--prompt_mode` (default `completion`) is how the **dataset** prompt is fed to generate. `completion` is fill-in (StarCoder). `instruct` wraps that string with the tokenizer chat template (user turn, `add_generation_prompt=True`) for chat models such as Qwen2.5-Coder-Instruct. This is **not** the same as HumanEvalPack’s dataset-level `instruction + stub` (always applied). Completions are still prompt-stripped for detect; the cache keeps the original dataset prompt.
 
@@ -456,6 +498,17 @@ unless you intend to wipe progress.
 Each job logs to `outputs/logs/{label}.log` and, on completion, writes the shared
 `outputs/generations/{algorithm}_{slug}_{model}_n{n_samples}.json` cache.
 
+### Rebuild every generation cache (`regenerate_generations.sh`)
+
+Regenerates all version-1 caches under batched, re-keyed, temperature-consistent
+sampling — see **Batched sampling, per-sample keys, cache version 2**. Env:
+`ALGORITHMS` (cache-stem prefix filter), `GEN_BATCH_SIZE` (default 20),
+`TEMPERATURE` (0.2), `TOP_P` (0.95), `MAX_NEW_TOKENS` (200), `DRY_RUN`,
+`ARCHIVE_DIR` (default `outputs/generations_v1`).
+
+`report_generation_diversity.py` prints mean distinct completions per task and
+exits non-zero if any cache is collapsed (every sample identical).
+
 ### Re-score existing generation caches
 
 Use these when `outputs/generations/` already has WM/unWM samples and you only
@@ -533,14 +586,18 @@ python -m unittest \
 | `scripts/run_expedit_ckpt_batch.sh` | Same for EXPEdit |
 | `scripts/run_detectability_from_generations.sh` | RQ2 detect on existing `outputs/generations/` caches |
 | `scripts/run_quality_from_generations.sh` | RQ1 Pass@k on existing caches; skips misnamed ckpt JSONL |
+| `scripts/regenerate_generations.sh` | Rebuild all version-1 caches with batched re-keyed sampling |
+| `scripts/report_generation_diversity.py` | Mean distinct completions per task; flags collapsed PF/Unbiased caches |
 | `tables/detectability_clean.tex` | Paper-ready detectability tables from `outputs/detectability/clean/` |
 
 **Naming / behavior tweaks**
 
 - **Quality JSON** — `outputs/quality/{algorithm}_{dataset_slug}_{model_slug}_n{n_samples}_pass.json`
   (always includes model slug so the same algorithm+dataset with different LMs do not overwrite).
-- **PF generation** — `generate_watermarked_text` runs under `torch.inference_mode()` so long
-  HumanEvalPack prompts do not OOM from autograd retaining KV-cache graphs.
+- **Batched generation** — every watermark is a `LogitsProcessor`; `n_samples`
+  completions come from one `generate` with `num_return_sequences`. PF, EXPEdit,
+  and Unbiased(delta) draw a per-sequence key offset so Pass@k is not a single
+  keyed draw repeated 20 times (see **Batched sampling, per-sample keys**).
 - **Pruned MarkLLM fork** — seven watermark algorithms (SynthID, Unbiased, EXPEdit, ITSEdit, PF,
   KGW, SWEET); removed unused text-only datasets and methods. Restored `visualize/`, `font/`,
   `requirements.txt` from upstream MarkLLM.
@@ -567,21 +624,29 @@ JSONL, the DS-1000 zip/tree, or rebuilt Cython `levenshtein.c`.
 | `scripts/run_expedit_ckpt_batch.sh` | Batch EXPEdit ckpt jobs |
 | `scripts/run_detectability_from_generations.sh` | Batch RQ2 detect from existing generation caches |
 | `scripts/run_quality_from_generations.sh` | Batch RQ1 Pass@k from existing generation caches |
+| `scripts/regenerate_generations.sh` | Rebuild version-1 caches (batched generate, per-sample keys, T=0.2 / top_p=0.95) |
+| `scripts/report_generation_diversity.py` | Distinct-completion report; exits non-zero if a cache is collapsed |
 | `tables/detectability_clean.tex` | LaTeX detectability result tables |
 | `scripts/__init__.py` | Package marker so `python -m scripts.postprocess_generations_cache` works |
 | `test/test_code_completion.py` | Stop-cut / nested-`if` / column-0 helper tests |
 | `test/test_detect_short_sequence.py` | Skip contract for KGW/SWEET/Unbiased/PF/EXPEdit/ITSEdit when too short |
+| `test/test_watermark_batching.py` | Per-sample keys, temperature/top-p on one-hot processors, cache version 2 |
+| `test/test_pf_generate.py` | End-to-end batched `generate` diversity + detect round-trip on gpt2 |
 
 ### Edited
 
 | File | What changed |
 |---|---|
-| `experiments/common.py` | `--prompt_mode {completion,instruct}`; `trust_remote_code=True` on model/tokenizer load |
-| `experiments/generation_cache.py` | Stop-truncated cache; `--prompt_mode` wrap; language/library in filenames |
-| `experiments/run_detectability.py` | `--threshold_mode`; ROC TPR@FPR; skip `invalid`; detect JSON includes model + language/library |
+| `experiments/common.py` | `--prompt_mode {completion,instruct}`; `--top_p` / `--gen_batch_size`; `trust_remote_code=True` on model/tokenizer load |
+| `experiments/generation_cache.py` | Batched `num_return_sequences`; `cache_version` 2; `watermarked_key_offsets` |
+| `experiments/run_detectability.py` | Re-keys PF/Unbiased per sample; `--threshold_mode`; ROC TPR@FPR; skip `invalid` |
 | `experiments/run_detectability_ckpt.py` | Same detect / skip / threshold logic; language-aware ckpt names |
 | `experiments/run_quality.py` | `code_eval` (HE/MBPP), OctoPack java/js + sandboxed C++ runner (HEP), HKUNLP `problem.test` + Chen (DS-1000); quality JSON includes model slug |
-| `watermark/pf/pf.py` | `torch.inference_mode()` in token loop (fixes GPU OOM on long prompts) |
+| `watermark/pf/pf.py` | `PFLogitsProcessor` (batched generate, per-sample key offsets; dropped the 1-D `max_seq_len` loop) |
+| `watermark/exp_edit/exp_edit.py` | `EXPEditLogitsProcessor` with counter/shift; temperature applied before exp-sampling |
+| `watermark/unbiased/unbiased.py` | Per-sample key offsets; warps before delta-reweight; per-row context history |
+| `watermark/synthid/synthid.py` | No internal temperature; `preprocess` resets tournament state per `generate` |
+| `watermark/base.py` | `generate_*_batch`, `KeyedProcessorMixin`, `build_sampling_warpers` |
 | `evaluation/dataset.py` | HEP requires `--language {cpp,java,js}`; DS-1000 loads HKUNLP zip not HF JSONL |
 | `evaluation/tools/pass_at_k.py` | `assemble_program`: HEP stub+body; DS-1000 `task + completion.strip()` |
 | `evaluation/tools/text_quality_analyzer.py` | `DS1000Judger` via HKUNLP `problem.test` (no longer a stub) |

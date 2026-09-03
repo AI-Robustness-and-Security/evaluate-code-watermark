@@ -10,9 +10,15 @@
 #   ALGORITHMS="SynthID PF" bash scripts/run_quality_from_generations.sh
 #   SKIP_EXISTING=1 bash scripts/run_quality_from_generations.sh
 #
+# ALGORITHMS entries are cache-stem prefixes matched as "{entry}_*.json", so a
+# longer prefix narrows to one dataset/language:
+#   ALGORITHMS="PF_humanevalpack-cpp SynthID_humanevalpack-cpp" \
+#     bash scripts/run_quality_from_generations.sh
+#
 # Env:
 #   GENERATIONS_DIR   default: outputs/generations
-#   ALGORITHMS        optional space-separated filter (default: all caches)
+#   ALGORITHMS        optional space-separated cache-stem prefix filter
+#                     (default: all caches)
 #   PASS_K            default: "1 10"
 #   QUALITY_DIR       default: outputs/quality
 #   SKIP_EXISTING     if 1, skip when matching quality JSON already exists

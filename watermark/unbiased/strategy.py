@@ -4,6 +4,13 @@ from typing import Union
 
 class WatermarkStrategy:
     """Base class for watermark strategies."""
+
+    # True when reweight_logits returns a point mass. HF applies its sampling
+    # warpers after custom logits processors, and dividing a (0, -inf) one-hot
+    # by a temperature leaves it unchanged, so such strategies must have the
+    # warpers applied to the logits before reweighting.
+    collapses_distribution: bool = False
+
     def from_random(self, rng: Union[torch.Generator, list[torch.Generator]], vocab_size: int) -> torch.LongTensor:
         raise NotImplementedError
         
@@ -12,6 +19,9 @@ class WatermarkStrategy:
 
 class DeltaStrategy(WatermarkStrategy):
     """Strategy for delta-reweight."""
+
+    collapses_distribution = True
+
     def from_random(self, rng: Union[torch.Generator, list[torch.Generator]], vocab_size: int) -> torch.LongTensor:
         if isinstance(rng, list):
             batch_size = len(rng)

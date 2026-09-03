@@ -22,11 +22,18 @@ import hashlib
 import numpy as np
 import numpy.typing as npt
 import random
-from typing import Tuple, Union
+from typing import Optional, Sequence, Tuple, Union
 import torch.nn.functional as F
 from math import sqrt
 from functools import partial
-from ..base import BaseWatermark, BaseConfig, unscored_detection
+from ..base import (
+    BaseWatermark,
+    BaseConfig,
+    KeyedProcessorMixin,
+    build_sampling_warpers,
+    mask_undecodable_token_ids,
+    unscored_detection,
+)
 from utils.utils import load_config_file
 from utils.transformers_config import TransformersConfig
 from exceptions.exceptions import AlgorithmNameMismatchError
@@ -45,7 +52,10 @@ class UnbiasedConfig(BaseConfig):
         self.p_threshold = self.config_dict['p_threshold']
         self.prefix_length = self.config_dict['prefix_length']  
         self.type = self.config_dict['type']
-        self.hash_key = random.getrandbits(1024).to_bytes(128, "big")
+        # Derive the secret key from config['key'] instead of random.getrandbits.
+        # A random key is only detectable within the process that generated the
+        # text, so scoring a cached generation in a later run used the wrong key.
+        self.hash_key = int(self.config_dict['key']).to_bytes(128, "big")
         self.n_grid = self.config_dict['n_grid']
         
     @property
@@ -65,26 +75,56 @@ class UnbiasedUtils:
         """
         self.config = config
         self.rng = torch.Generator(device=self.config.device)
-        self.cc_history = set()
+        # One history per batch row: with num_return_sequences > 1 a single
+        # shared set would let one sequence's contexts mask another's.
+        self.cc_histories: list[set] = []
         self.state_indicator = 0 # 0 for generation, 1 for detection and visualization
         self.strategy = {
             "delta": DeltaStrategy(),
             "gamma": GammaStrategy()
         }[self.config.type]
-        
+        # The LLR test compares the model distribution against the reweighted
+        # one, so detection must reweight the same distribution generation did.
+        # delta-reweight runs after the sampling warpers, so scoring raw logits
+        # would compare against a distribution that was never sampled from.
+        self.warpers = (
+            build_sampling_warpers(config)
+            if self.strategy.collapses_distribution
+            else []
+        )
 
-    def _get_rng_seed(self, context_code: any) -> int:
-        """Get the random seed from the given context code and private key."""
-        if (
-            (not self.config.ignore_history_generation and self.state_indicator == 0) or 
-            (not self.config.ignore_history_detection and self.state_indicator == 1)
-        ):
-            self.cc_history.add(context_code)
-            
+    def warp_logits(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        for warper in self.warpers:
+            scores = warper(input_ids, scores)
+        return scores
+
+    def _history_enabled(self) -> bool:
+        return (
+            (not self.config.ignore_history_generation and self.state_indicator == 0)
+            or (not self.config.ignore_history_detection and self.state_indicator == 1)
+        )
+
+    def _history_for(self, row: int) -> set:
+        while len(self.cc_histories) <= row:
+            self.cc_histories.append(set())
+        return self.cc_histories[row]
+
+    def clear_history(self, batch_size: int = 0) -> None:
+        self.cc_histories = [set() for _ in range(batch_size)]
+
+    def _get_rng_seed(self, context_code: any, key_offset: int = 0, row: int = 0) -> int:
+        """Get the random seed from the context code, private key and key offset."""
+        if self._history_enabled():
+            self._history_for(row).add(context_code)
+
         m = hashlib.sha256()
         m.update(context_code)
         m.update(self.config.hash_key)
-        
+        if key_offset:
+            # Per-sample re-keying: delta-reweight is a point mass, so without a
+            # distinct key every sequence in the batch decodes identically.
+            m.update(int(key_offset).to_bytes(8, "big"))
+
         full_hash = m.digest()
         seed = int.from_bytes(full_hash, "big") % (2**32 - 1)
         return seed
@@ -96,25 +136,32 @@ class UnbiasedUtils:
         else:
             return context[-self.config.prefix_length : ].detach().cpu().numpy().tobytes()
     
-    def get_seed_for_cipher(self, input_ids: torch.LongTensor) -> Tuple[torch.FloatTensor, torch.FloatTensor]:
+    def get_seed_for_cipher(
+        self,
+        input_ids: torch.LongTensor,
+        key_offsets: Optional[Sequence[int]] = None,
+    ) -> Tuple[torch.FloatTensor, torch.FloatTensor]:
         """Get the mask and seeds for the cipher."""
         batch_size = input_ids.size(0)
-        context_codes = [
-            self._extract_context_code(input_ids[i]) for i in range(batch_size)
-        ]
+        offsets = [0] * batch_size if key_offsets is None else list(key_offsets)
 
-        mask, seeds = zip(
-            *[
-                (context_code in self.cc_history, self._get_rng_seed(context_code))
-                for context_code in context_codes 
-            ]
-        )
-        
+        mask, seeds = [], []
+        for i in range(batch_size):
+            context_code = self._extract_context_code(input_ids[i])
+            # Membership is checked before _get_rng_seed records the context.
+            mask.append(context_code in self._history_for(i))
+            seeds.append(self._get_rng_seed(context_code, int(offsets[i]), row=i))
+
         return mask, seeds
     
-    def _apply_watermark(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> Tuple[torch.FloatTensor, torch.FloatTensor]:
+    def _apply_watermark(
+        self,
+        input_ids: torch.LongTensor,
+        scores: torch.FloatTensor,
+        key_offsets: Optional[Sequence[int]] = None,
+    ) -> Tuple[torch.FloatTensor, torch.FloatTensor]:
         """Apply watermark to the scores."""
-        mask, seeds = self.get_seed_for_cipher(input_ids)
+        mask, seeds = self.get_seed_for_cipher(input_ids, key_offsets)
         
         rng = [
             torch.Generator(device=scores.device).manual_seed(seed) for seed in seeds
@@ -253,7 +300,7 @@ class UnbiasedUtils:
         """Transform value to range [0, 1]."""
         return value/(value + 1)
     
-    def score_sequence(self, text: str) -> tuple[float, list[int]]:
+    def score_sequence(self, text: str, key_offset: int = 0) -> tuple[float, list[int]]:
         """Score the input_ids and return z_score and green_token_flags."""
         # Step 1: Get dist for grid-search
         n = self.config.n_grid
@@ -277,10 +324,12 @@ class UnbiasedUtils:
         
         for i in range(self.config.prefix_length - 1, logits.size(1) - 1): # Skip prefix tokens & logits for new token
             pre_input_ids = input_ids[:, :i+1]
-            # Original logits 
-            t = logits[:, i]
+            # Original logits, warped exactly as the processor warps them
+            t = self.warp_logits(pre_input_ids, logits[:, i])
             # Modified logits
-            mask, reweighted_scores = self._apply_watermark(pre_input_ids, t)
+            mask, reweighted_scores = self._apply_watermark(
+                pre_input_ids, t, [key_offset]
+            )
             
             old_logits[:, i] = t
             if self.config.ignore_history_detection:
@@ -309,7 +358,7 @@ class UnbiasedUtils:
         # which corrupts the grid-search sum and the resulting p-value.
         scores = scores[0].detach().float().cpu().numpy().astype(np.float64) # This line was commented out.
         
-        labels = np.array(labels[0].cpu())
+        labels = labels[0].detach().cpu().numpy()
         
         # Step 5: Choose the best index for grid search
         sum_scores = np.sum(scores, axis=0)
@@ -334,7 +383,7 @@ class UnbiasedUtils:
         
         return float(p_val), highlight_values # added float() to convert p_val to float
 
-class UnbiasedLogitsProcessor(LogitsProcessor):
+class UnbiasedLogitsProcessor(KeyedProcessorMixin, LogitsProcessor):
     """LogitsProcessor for DiP algorithm, process logits to add watermark."""
 
     def __init__(self, config: UnbiasedConfig, utils: UnbiasedUtils, *args, **kwargs) -> None:
@@ -347,14 +396,38 @@ class UnbiasedLogitsProcessor(LogitsProcessor):
         """
         self.config = config
         self.utils = utils
+        # delta-reweight returns a point mass, so the sampling warpers have to
+        # run here; gamma-reweight keeps full support and HF warps it correctly.
+        self.warpers = (
+            build_sampling_warpers(config)
+            if utils.strategy.collapses_distribution
+            else []
+        )
+        self.key_offsets = None
+        self.counter = 0
+
+    def preprocess(self, batch_size: int) -> None:
+        super().preprocess(batch_size)
+        self.utils.state_indicator = 0
+        self.utils.clear_history(batch_size)
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         """Process logits to add watermark."""
         if input_ids.shape[-1] < self.config.prefix_length:
             return scores
-        
-        mask, reweighted_scores = self.utils._apply_watermark(input_ids, scores)
-        
+
+        scores = mask_undecodable_token_ids(
+            scores, self.config.generation_tokenizer
+        )
+        for warper in self.warpers:
+            scores = warper(input_ids, scores)
+
+        offsets = self.offsets_for(input_ids.shape[0])
+        mask, reweighted_scores = self.utils._apply_watermark(
+            input_ids, scores, offsets.tolist()
+        )
+
+        self.counter += 1
         if self.config.ignore_history_generation:
             return reweighted_scores
         else:
@@ -384,48 +457,48 @@ class UnbiasedWatermark(BaseWatermark):
     
     def generate_watermarked_text(self, prompt: str, *args, **kwargs) -> str:
         """Generate watermarked text."""
+        return self.generate_watermarked_batch(prompt, 1)[0]
 
-        # Set the state indicator to 0 for generation
-        self.utils.state_indicator = 0
-        
-        # Configure generate_with_watermark
-        generate_with_watermark = partial(
-            self.config.generation_model.generate,
-            logits_processor=LogitsProcessorList([self.logits_processor]), 
-            **self.config.gen_kwargs
-        )
-        
-        # Encode prompt
-        encoded_prompt = self.config.generation_tokenizer(prompt, return_tensors="pt", add_special_tokens=True).to(self.config.device)
-        # Generate watermarked text
-        encoded_watermarked_text = generate_with_watermark(**encoded_prompt)
-        # Decode
-        watermarked_text = self.config.generation_tokenizer.batch_decode(encoded_watermarked_text, skip_special_tokens=True)[0]
-        # Clear the history
-        self.utils.cc_history.clear()
-        return watermarked_text
-    
-    def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
-        """Detect watermark in the text."""
-        
+    def generate_watermarked_batch(self, prompt: str, n_samples: int = 1) -> list[str]:
+        texts = super().generate_watermarked_batch(prompt, n_samples)
+        self.utils.clear_history()
+        return texts
+
+    def detect_watermark(
+        self,
+        text: str,
+        return_dict: bool = True,
+        key_offset: Optional[int] = None,
+        *args,
+        **kwargs,
+    ):
+        """Detect watermark in the text.
+
+        ``key_offset`` must match the offset the sample was generated with; the
+        harness records it per sample in the generation cache.
+        """
+
         # Set the state indicator to 1 for detection
         self.utils.state_indicator = 1
+        self.utils.clear_history(1)
 
         encoded = self.config.generation_tokenizer(
             text, return_tensors="pt", add_special_tokens=False
         )["input_ids"]
         if encoded.numel() <= self.config.prefix_length:
-            self.utils.cc_history.clear()
+            self.utils.clear_history()
             return unscored_detection(return_dict)
         
         # Compute z-score using a utility method
-        p_val, _ = self.utils.score_sequence(text)
+        p_val, _ = self.utils.score_sequence(
+            text, key_offset=self._resolve_key_offset(key_offset)
+        )
         
         # Determine if the z-score indicates a watermark
         is_watermarked = p_val < self.config.p_threshold
 
         # Clear the history
-        self.utils.cc_history.clear()
+        self.utils.clear_history()
 
         # Return results based on the return_dict flag
         if return_dict:
@@ -438,9 +511,12 @@ class UnbiasedWatermark(BaseWatermark):
         
         # Set the state indicator to 1 for visualization
         self.utils.state_indicator = 1
+        self.utils.clear_history(1)
         
         # Compute the highlight values
-        _, highlight_values = self.utils.score_sequence(text)
+        _, highlight_values = self.utils.score_sequence(
+            text, key_offset=self._resolve_key_offset()
+        )
         
         # Encode text
         encoded_text = self.config.generation_tokenizer(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0].to(self.config.device)
@@ -452,6 +528,6 @@ class UnbiasedWatermark(BaseWatermark):
             decoded_tokens.append(token)
         
         # Clear the history
-        self.utils.cc_history.clear()
+        self.utils.clear_history()
         
         return DataForVisualization(decoded_tokens, highlight_values)

@@ -45,6 +45,7 @@ def run_generate(args: argparse.Namespace) -> dict:
         device=args.device,
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
+        top_p=args.top_p,
         dtype=args.dtype,
     )
     watermark = load_watermark(args.algorithm, transformers_config, args.config_path)
@@ -64,10 +65,12 @@ def run_generate(args: argparse.Namespace) -> dict:
         max_new_tokens=args.max_new_tokens,
         config_path=args.config_path,
         temperature=args.temperature,
+        top_p=args.top_p,
         dtype=resolve_dtype_name(args.dtype, args.device),
         prompt_mode=args.prompt_mode,
         language=args.language,
         library=args.library,
+        batch_size=args.gen_batch_size,
     )
     path = build_cache_path(
         args.output_dir,

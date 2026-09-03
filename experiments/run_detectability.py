@@ -264,7 +264,7 @@ def maybe_wrap_gof(watermark, args: argparse.Namespace):
     )
 
 
-def _select_texts(samples: List[str], detect_sample_index: Optional[int]) -> List[str]:
+def _select_texts(samples: List, detect_sample_index: Optional[int]) -> List:
     if detect_sample_index is None:
         return list(samples)
     if detect_sample_index < 0 or detect_sample_index >= len(samples):
@@ -273,6 +273,20 @@ def _select_texts(samples: List[str], detect_sample_index: Optional[int]) -> Lis
             f"for n_samples={len(samples)}"
         )
     return [samples[detect_sample_index]]
+
+
+def _task_key_offsets(task: dict) -> List[Optional[int]]:
+    """Per-sample generation key offsets, or all-None when the cache has none.
+
+    PF and Unbiased draw a fresh key per sample so that a batch does not decode
+    identically; their detectors need that exact key. KGW, SWEET, SynthID and
+    EXPEdit record nothing, and score the same way regardless.
+    """
+    samples = task.get("watermarked", [])
+    offsets = task.get("watermarked_key_offsets") or []
+    if len(offsets) != len(samples):
+        return [None] * len(samples)
+    return [int(o) for o in offsets]
 
 
 def _score_texts(
@@ -314,6 +328,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
         device=args.device,
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
+        top_p=args.top_p,
         dtype=args.dtype,
     )
     # Generate with the native watermark; wrap for GoF only at detection time.
@@ -334,10 +349,12 @@ def run_detectability(args: argparse.Namespace) -> dict:
         max_new_tokens=args.max_new_tokens,
         config_path=args.config_path,
         temperature=args.temperature,
+        top_p=args.top_p,
         dtype=resolve_dtype_name(args.dtype, args.device),
         prompt_mode=args.prompt_mode,
         language=args.language,
         library=args.library,
+        batch_size=args.gen_batch_size,
     )
     gens_path = build_cache_path(
         args.output_dir,
@@ -364,9 +381,12 @@ def run_detectability(args: argparse.Namespace) -> dict:
         prompt = task["prompt"]
         wm_texts = _select_texts(task["watermarked"], args.detect_sample_index)
         unwm_texts = _select_texts(task["unwatermarked"], args.detect_sample_index)
+        offsets = _select_texts(_task_key_offsets(task), args.detect_sample_index)
         # Pair by sample index so a short WM/unWM skip does not desync lists.
-        for wm_text, unwm_text in zip(wm_texts, unwm_texts):
+        for wm_text, unwm_text, key_offset in zip(wm_texts, unwm_texts, offsets):
             n_considered += 1
+            # Re-key to the sample's generation key; no-op when none was recorded.
+            watermark.set_key_offset(key_offset)
             wm_scored = _score_texts(detect_watermark, [wm_text], attack_editors, prompt)
             unwm_scored = _score_texts(
                 detect_watermark, [unwm_text], attack_editors, prompt

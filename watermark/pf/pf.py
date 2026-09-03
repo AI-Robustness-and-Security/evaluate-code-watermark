@@ -17,37 +17,27 @@
 # Description: Implementation of PF algorithm
 # ==============================================
 
-from typing import List, Sequence, Tuple
-import torch
-import numpy as np
-from scipy.stats import gamma
-from sympy.physics.units import temperature
+from typing import List, Optional
 
-from ..base import BaseConfig, BaseWatermark, unscored_detection
+import numpy as np
+import torch
+from scipy.stats import gamma
+from transformers import LogitsProcessor
+
+from ..base import (
+    BaseConfig,
+    BaseWatermark,
+    KeyedProcessorMixin,
+    build_sampling_warpers,
+    mask_undecodable_token_ids,
+    unscored_detection,
+)
 from utils.transformers_config import TransformersConfig
 
-
-def clip_prompt_ids(
-    prompt_tokens: Sequence[int],
-    max_new_tokens: int,
-    max_seq_len: int,
-) -> Tuple[List[int], int, bool]:
-    """Fit prompt ids into a ``max_seq_len`` buffer without growing it.
-
-    When the prompt already exceeds the buffer (MBPP 3-shot on Qwen can), keep
-    the **suffix** so the target task remains, and still reserve room for
-    ``max_new_tokens``. Returns ``(clipped_ids, total_len, was_clipped)``.
-    """
-    ids = list(prompt_tokens)
-    max_new = max(0, int(max_new_tokens))
-    cap = int(max_seq_len)
-    n = len(ids)
-    total_len = min(cap, n + max_new)
-    if n <= total_len:
-        return ids, total_len, False
-    keep = max(0, cap - max_new)
-    clipped = ids[-keep:] if keep else []
-    return clipped, min(cap, len(clipped) + max_new), True
+# Diffuses a per-sample key offset into the context-derived seed. Offset 0 is a
+# no-op, so single-key behaviour matches the pre-batching implementation.
+_OFFSET_MULTIPLIER = 6364136223846793005
+_SEED_MODULUS = 2 ** 64 - 1
 
 
 # PF algorithm configuration class
@@ -60,8 +50,6 @@ class PFConfig(BaseConfig):
         self.ngram = self.config_dict['ngram']
         self.seed = self.config_dict['seed']
         self.seeding = self.config_dict['seeding']
-        self.max_seq_len = self.config_dict['max_seq_len']
-
 
     @property
     def algorithm_name(self) -> str:
@@ -90,12 +78,12 @@ class PFUtils:
         return self.hashtable[integer_tensor.cpu() % len(self.hashtable)]
 
 
-    def get_seed_rng(self, input_ids: torch.LongTensor) -> int:
-        """get a random seed according to input tokens."""
+    def get_seed_rng(self, input_ids: torch.LongTensor, key_offset: int = 0) -> int:
+        """get a random seed according to input tokens and the sample's key offset."""
         if self.config.seeding == 'hash':
             seed = self.config.seed
             for i in input_ids:
-                seed = (seed * self.config.salt_key + i.item()) % (2 ** 64 - 1)
+                seed = (seed * self.config.salt_key + i.item()) % _SEED_MODULUS
         elif self.config.seeding == 'additive':
             seed = self.config.salt_key * torch.sum(input_ids).item()
             seed = self.hashint(seed)
@@ -105,49 +93,23 @@ class PFUtils:
         elif self.config.seeding == 'min':
             seed = self.hashint(self.config.salt_key * input_ids)
             seed = torch.min(seed).item()
-        return seed
+        if key_offset:
+            seed = (int(seed) * _OFFSET_MULTIPLIER + int(key_offset)) % _SEED_MODULUS
+        return int(seed)
 
-    def sample_next(
-            self,
-            logits: torch.FloatTensor,
-            ngram_tokens: torch.LongTensor,
-            temperature: float,
-            top_p: float
-    ) -> torch.LongTensor:
-        """generate next token from logits."""
-        if temperature > 0:
-            probs = torch.softmax(logits / temperature, dim=-1)
-            probs_sort, probs_idx = torch.sort(probs, dim=-1, descending=True)
-            probs_sum = torch.cumsum(probs_sort, dim=-1)
-            mask = probs_sum - probs_sort > top_p
-            probs_sort[mask] = 0.0
-            probs_sort.div_(probs_sort.sum(dim=-1, keepdim=True))
-            log_probs = probs_sort.log()
+    def key_stream(self, ngram_tokens: torch.LongTensor, key_offset: int = 0) -> torch.Tensor:
+        """Per-position uniform key vector for one sequence."""
+        self.rng.manual_seed(self.get_seed_rng(ngram_tokens, key_offset))
+        rs = torch.rand(
+            self.config.vocab_size, generator=self.rng, device=self.rng.device
+        )
+        return rs.roll(-self.config.payload)
 
-            seed = self.get_seed_rng(ngram_tokens)
-            self.rng.manual_seed(seed)
-
-            rs = torch.rand(self.config.vocab_size, generator=self.rng, device=self.rng.device)
-            rs = rs.roll(-self.config.payload)
-            rs = torch.Tensor(rs).to(probs_sort.device)
-            rs = rs[probs_idx]
-
-            log_probs = log_probs - rs.log()
-
-
-            next_token = torch.argmax(log_probs, dim=-1, keepdim=True)
-            next_token = torch.gather(probs_idx, -1, next_token)
-        else:
-            next_token = torch.argmax(logits, dim=-1)
-
-        return next_token.reshape(-1)
-
-
-
-    def score_tok(self, ngram_tokens: List[int], token_id: int) -> torch.Tensor:
+    def score_tok(self, ngram_tokens: List[int], token_id: int, key_offset: int = 0) -> torch.Tensor:
         """calculate scores of each token."""
-        seed = self.get_seed_rng(torch.tensor(ngram_tokens))
-        self.rng.manual_seed(seed)
+        self.rng.manual_seed(
+            self.get_seed_rng(torch.tensor(ngram_tokens), key_offset)
+        )
         rs = torch.rand(self.config.vocab_size, generator=self.rng, device=self.rng.device)
         # avoid log(0)
         rs[rs == 0] = 1e-4
@@ -168,7 +130,8 @@ class PFUtils:
             text: str,
             scoring_method: str = "none",
             ntoks_max: int = None,
-            payload_max: int = 0
+            payload_max: int = 0,
+            key_offset: int = 0,
     ) -> np.array :
         """
         Get score increment for each token in list of texts.
@@ -180,6 +143,7 @@ class PFUtils:
                 'v2': only score unique {wm window+tok} is unique
             ntoks_max: maximum number of tokens
             payload_max: maximum number of messages
+            key_offset: per-sample key offset used at generation time
         Output:
             score_lists: list of [np array of score increments for every token and payload] for each text
         """
@@ -205,7 +169,7 @@ class PFUtils:
                     continue
                 seen_ntuples.add(tup_for_unique)
 
-            rt = self.score_tok(ngram_tokens, tokens_id[cur_pos])
+            rt = self.score_tok(ngram_tokens, tokens_id[cur_pos], key_offset)
             rt = rt[:payload_max + 1]
             rts.append(rt)
 
@@ -218,6 +182,42 @@ class PFUtils:
         aggregated_score = sum(score_lists)
         return aggregated_score
 
+
+class PFLogitsProcessor(KeyedProcessorMixin, LogitsProcessor):
+    """Permute-and-flip decoding as a batched LogitsProcessor.
+
+    Selects ``argmax(log p - log r)`` where ``r`` is a keyed uniform vector, so
+    the returned scores are a one-hot. That makes HF's own temperature/top-p
+    warpers no-ops, hence the warpers are applied here first.
+    """
+
+    def __init__(self, config: PFConfig, utils: PFUtils) -> None:
+        self.config = config
+        self.utils = utils
+        self.warpers = build_sampling_warpers(config)
+        self.key_offsets = None
+        self.counter = 0
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        batch_size = input_ids.shape[0]
+        offsets = self.offsets_for(batch_size)
+
+        scores = mask_undecodable_token_ids(
+            scores, self.config.generation_tokenizer
+        )
+        for warper in self.warpers:
+            scores = warper(input_ids, scores)
+
+        log_probs = torch.log_softmax(scores.float(), dim=-1)
+        picks = torch.empty(batch_size, dtype=torch.long, device=scores.device)
+        for b in range(batch_size):
+            ngram_tokens = input_ids[b, -self.config.ngram:]
+            rs = self.utils.key_stream(ngram_tokens, int(offsets[b])).to(scores.device)
+            picks[b] = torch.argmax(log_probs[b] - rs.log())
+
+        self.counter += 1
+        out = torch.full_like(scores, float("-inf"))
+        return out.scatter(1, picks.unsqueeze(-1), 0.0)
 
 
 class PF(BaseWatermark):
@@ -235,86 +235,47 @@ class PF(BaseWatermark):
         elif isinstance(algorithm_config, PFConfig):
             self.config = algorithm_config
         else:
-            raise TypeError("algorithm_config must be either a path string or a SIRConfig instance")
+            raise TypeError("algorithm_config must be either a path string or a PFConfig instance")
 
         self.utils = PFUtils(self.config)
+        self.logits_processor = PFLogitsProcessor(self.config, self.utils)
 
     def generate_watermarked_text(self, prompt: str, *args, **kwargs) -> str:
         """Generate watermarked text using the PF algorithm."""
+        return self.generate_watermarked_batch(prompt, 1)[0]
 
-        prompt_tokens = self.config.generation_tokenizer.encode(prompt, add_special_tokens=False)
-        max_new_tokens = int(self.config.gen_kwargs["max_new_tokens"])
-        prompt_ids, total_len, clipped = clip_prompt_ids(
-            prompt_tokens, max_new_tokens, self.config.max_seq_len
-        )
-        min_prompt_size = len(prompt_ids)
+    def detect_watermark(
+        self,
+        text: str,
+        return_dict: bool = True,
+        key_offset: Optional[int] = None,
+        *args,
+        **kwargs,
+    ):
+        """Detect watermark in the text.
 
-        tokens = torch.full((total_len,), self.utils.pad_id).to(self.config.generation_model.device).long()
-        if min_prompt_size:
-            tokens[:min_prompt_size] = torch.tensor(
-                prompt_ids, dtype=torch.long, device=tokens.device
-            )
-        input_text_mask = tokens != self.utils.pad_id
-
-        start_pos = min_prompt_size
-        prev_pos = 0
-        # Token-by-token forward with KV cache must not build an autograd graph:
-        # without inference_mode, long prompts (e.g. HumanEvalPack java ~800 steps)
-        # retain every step's activations via past_key_values and OOM (~30 GiB).
-        with torch.inference_mode():
-            outputs = None
-            for cur_pos in range(start_pos, total_len):
-                outputs = self.config.generation_model.forward(
-                    tokens[prev_pos:cur_pos].unsqueeze(0), use_cache=True,
-                    past_key_values=outputs.past_key_values if outputs is not None else None
-                )
-                ngram_tokens = tokens[cur_pos - self.config.ngram:cur_pos]
-                temperature = self.config.gen_kwargs.get("temperature", 0.9)
-                top_p = self.config.gen_kwargs.get("top_p", 1.0)
-                next_toks = self.utils.sample_next(outputs.logits[:, -1, :], ngram_tokens, temperature, top_p)
-                tokens[cur_pos] = torch.where(input_text_mask[cur_pos], tokens[cur_pos], next_toks)
-                prev_pos = cur_pos
-
-        tokens = tokens.tolist()
-        prompt_part = tokens[:min_prompt_size]
-        gen_part = tokens[min_prompt_size : min_prompt_size + max_new_tokens]
-        try:
-            gen_part = gen_part[: gen_part.index(self.utils.eos_id)]
-        except ValueError:
-            pass
-
-        if clipped:
-            # Decode dropped the few-shot prefix. Reattach the original prompt so
-            # strip_prompt / finalize_completion still match gen_prompt.
-            return prompt + self.config.generation_tokenizer.decode(gen_part)
-
-        tokens = prompt_part + gen_part
-        try:
-            tokens = tokens[: tokens.index(self.utils.eos_id)]
-        except ValueError:
-            pass
-        return self.config.generation_tokenizer.decode(tokens)
-
-    def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
-        """Detect watermark in the text."""
+        ``key_offset`` must match the offset the sample was generated with; the
+        harness records it per sample in the generation cache.
+        """
 
         tokens_id = self.config.generation_tokenizer.encode(text, add_special_tokens=False)
         # Scoring starts at position ngram+1; shorter texts used to get score 0.
         if len(tokens_id) <= self.config.ngram:
             return unscored_detection(return_dict)
 
-        scores = self.utils.get_scores_by_t(text)
+        scores = self.utils.get_scores_by_t(
+            text, key_offset=self._resolve_key_offset(key_offset)
+        )
         score = self.utils.get_scores(scores)
         alpha = self.config.gen_kwargs.get("alpha", 0.01)
         threshold = self.utils.get_threshold(len(scores), alpha)
         # get_scores sums over tokens and returns one entry per payload slot, i.e. shape
         # (payload_max + 1,). numpy >= 2 rejects float() on a size-1 array, so reduce
         # explicitly: with payload=0 there is a single slot, and for multi-bit payloads
-        # PF is scored on the best-scoring slot. THE FOLLOWING TWO LINES WERE ADDED.
+        # PF is scored on the best-scoring slot.
         score_arr = np.asarray(score, dtype=float).reshape(-1)
         score = float(score_arr.max()) if score_arr.size else 0.0
         result = bool(score > threshold)
-        # score = float(score) # THIS LINE WAS REMOVED.
         if return_dict:
             return {"is_watermarked": result, "score": score}
         else:
@@ -322,9 +283,3 @@ class PF(BaseWatermark):
 
     def get_data_for_visualize(self, text, *args, **kwargs):
         pass
-
-
-
-
-
-

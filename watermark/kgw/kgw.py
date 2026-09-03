@@ -217,21 +217,7 @@ class KGW(BaseWatermark):
     
     def generate_watermarked_text(self, prompt: str, *args, **kwargs) -> str:
         """Generate watermarked text."""
-
-        # Configure generate_with_watermark
-        generate_with_watermark = partial(
-            self.config.generation_model.generate,
-            logits_processor=LogitsProcessorList([self.logits_processor]), 
-            **self.config.gen_kwargs
-        )
-        
-        # Encode prompt
-        encoded_prompt = self.config.generation_tokenizer(prompt, return_tensors="pt", add_special_tokens=True).to(self.config.device)
-        # Generate watermarked text
-        encoded_watermarked_text = generate_with_watermark(**encoded_prompt)
-        # Decode
-        watermarked_text = self.config.generation_tokenizer.batch_decode(encoded_watermarked_text, skip_special_tokens=True)[0]
-        return watermarked_text
+        return self.generate_watermarked_batch(prompt, 1)[0]
     
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
         """Detect watermark in the text."""

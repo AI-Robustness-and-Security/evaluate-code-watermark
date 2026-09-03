@@ -121,7 +121,7 @@ class TestUnbiasedShortDetect(unittest.TestCase):
         out = ub.detect_watermark("x", return_dict=True)
         self.assertTrue(out["invalid"])
         ub.utils.score_sequence.assert_not_called()
-        ub.utils.cc_history.clear.assert_called()
+        ub.utils.clear_history.assert_called()
 
 
 class TestPFShortDetect(unittest.TestCase):

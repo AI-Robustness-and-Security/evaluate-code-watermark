@@ -20,7 +20,15 @@
 import torch
 import numpy as np
 from math import log
-from ..base import BaseWatermark, BaseConfig, unscored_detection
+from transformers import LogitsProcessor
+from ..base import (
+    BaseWatermark,
+    BaseConfig,
+    KeyedProcessorMixin,
+    build_sampling_warpers,
+    mask_undecodable_token_ids,
+    unscored_detection,
+)
 from .mersenne import MersenneRNG
 from utils.utils import load_config_file
 try:
@@ -40,7 +48,6 @@ class EXPEditConfig(BaseConfig):
     def initialize_parameters(self) -> None:
         """Initialize algorithm-specific parameters."""
         self.pseudo_length = self.config_dict['pseudo_length']
-        self.sequence_length = self.config_dict['sequence_length']
         self.n_runs = self.config_dict['n_runs']
         self.p_threshold = self.config_dict['p_threshold']
         self.key = self.config_dict['key']
@@ -102,6 +109,54 @@ class EXPEditUtils:
         return np.min(A), np.argmin(A)
 
 
+class EXPEditLogitsProcessor(KeyedProcessorMixin, LogitsProcessor):
+    """EXPEdit exponential sampling as a batched LogitsProcessor.
+
+    Each sequence in the batch starts at its own random offset into the key
+    matrix ``xi`` and walks it with a shared step counter, so 20 sequences from
+    one prompt decode differently under one secret key. The detector recovers
+    the offset by searching every cyclic alignment, so it is never recorded.
+    """
+
+    # `one_run` minimises over all pseudo_length alignments, so detection does
+    # not need to know which offset a sample used.
+    reports_key_offsets = False
+
+    def __init__(self, config: EXPEditConfig, utils: "EXPEditUtils") -> None:
+        self.config = config
+        self.utils = utils
+        self.warpers = build_sampling_warpers(config)
+        self.key_offset_space = config.pseudo_length
+        self.key_offsets = None
+        self.counter = 0
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        batch_size = input_ids.shape[0]
+        shifts = self.offsets_for(batch_size)
+
+        # exp_sampling returns a single token, so HF's own temperature/top-p
+        # warpers would be applied to a one-hot and do nothing.
+        scores = mask_undecodable_token_ids(
+            scores, self.config.generation_tokenizer
+        )
+        for warper in self.warpers:
+            scores = warper(input_ids, scores)
+
+        probs = torch.softmax(scores.float(), dim=-1).cpu()
+        pseudo_length = self.config.pseudo_length
+        u = torch.stack(
+            [
+                self.utils.xi[(int(shifts[b]) + self.counter) % pseudo_length, :]
+                for b in range(batch_size)
+            ]
+        )
+        picks = self.utils.exp_sampling(probs, u).to(scores.device)
+
+        self.counter += 1
+        out = torch.full_like(scores, float("-inf"))
+        return out.scatter(1, picks.reshape(-1, 1), 0.0)
+
+
 class EXPEdit(BaseWatermark):
     """Top-level class for the EXPEdit algorithm."""
     def __init__(self, algorithm_config: str | EXPEditConfig, transformers_config: TransformersConfig | None = None, *args, **kwargs) -> None:
@@ -113,46 +168,11 @@ class EXPEdit(BaseWatermark):
             raise TypeError("algorithm_config must be either a path string or a EXPEditConfig instance")
         
         self.utils = EXPEditUtils(self.config)
+        self.logits_processor = EXPEditLogitsProcessor(self.config, self.utils)
 
     def generate_watermarked_text(self, prompt: str, *args, **kwargs):
         """Generate watermarked text."""
-
-        # Encode prompt
-        encoded_prompt = self.config.generation_tokenizer.encode(prompt, return_tensors="pt", add_special_tokens=True).to(self.config.device)
-
-        # Initialize
-        shift = torch.randint(self.config.pseudo_length, (1,))
-        inputs = encoded_prompt
-        attn = torch.ones_like(inputs)
-        past = None
-
-        # Generate tokens
-        for i in range(self.config.sequence_length):
-            with torch.no_grad():
-                if past:
-                    output = self.config.generation_model(inputs[:,-1:], past_key_values=past, attention_mask=attn)
-                else:
-                    output = self.config.generation_model(inputs)
-            
-            # Get probabilities
-            probs = torch.nn.functional.softmax(output.logits[:,-1, :self.config.vocab_size], dim=-1).cpu()
-            
-            # Sample token to add watermark
-            token = self.utils.exp_sampling(probs, self.utils.xi[(shift + i) % self.config.pseudo_length,:]).to(self.config.device)
-            
-            # Update inputs
-            inputs = torch.cat([inputs, token], dim=-1)
-
-            # Update past
-            past = output.past_key_values
-
-            # Update attention mask
-            attn = torch.cat([attn, attn.new_ones((attn.shape[0], 1))], dim=-1)
-        
-        watermarked_tokens = inputs[0].detach().cpu()
-        watermarked_text = self.config.generation_tokenizer.decode(watermarked_tokens, skip_special_tokens=True)
-
-        return watermarked_text
+        return self.generate_watermarked_batch(prompt, 1)[0]
 
     def detect_watermark(self, text: str, return_dict: bool = True, *args, **kwargs):
         """Detect watermark in the text."""
