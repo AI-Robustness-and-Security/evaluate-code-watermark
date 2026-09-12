@@ -61,7 +61,7 @@ def mask_undecodable_token_ids(scores: torch.FloatTensor, tokenizer) -> torch.Fl
     Watermark tables are sized to the model's logit dimension (see
     ``_model_vocab_size``). One-hot decoders (PF, EXPEdit, Unbiased-delta)
     can otherwise pick a padded id, after which OpenCoder's SentencePiece
-    tokenizer crashes in ``EndOfFunctionCriteria``.
+    tokenizer crashes in ``EndOfFunctionCriteria`` / ``batch_decode``.
     """
     cutoff = decode_vocab_size(tokenizer)
     if cutoff is None or cutoff >= scores.shape[-1]:
@@ -69,6 +69,37 @@ def mask_undecodable_token_ids(scores: torch.FloatTensor, tokenizer) -> torch.Fl
     scores = scores.clone()
     scores[..., cutoff:] = float("-inf")
     return scores
+
+
+def clamp_undecodable_token_ids(
+    sequences: torch.Tensor,
+    tokenizer,
+) -> torch.Tensor:
+    """Replace tokenizer-out-of-range ids with ``pad_token_id`` before decode.
+
+    Belt-and-suspenders for OpenCoder/Qwen: even when logits are masked,
+    ``batch_decode`` must not call ``IdToPiece`` on LM-head pad ids.
+    """
+    cutoff = decode_vocab_size(tokenizer)
+    if cutoff is None:
+        return sequences
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = getattr(tokenizer, "eos_token_id", None)
+    if pad_id is None:
+        pad_id = 0
+    if not torch.any(sequences >= cutoff):
+        return sequences
+    clamped = sequences.clone()
+    clamped[clamped >= cutoff] = int(pad_id)
+    return clamped
+
+
+def safe_batch_decode(tokenizer, sequences: torch.Tensor, **kwargs):
+    """``batch_decode`` after clamping LM-head pad ids that crash SentencePiece."""
+    return tokenizer.batch_decode(
+        clamp_undecodable_token_ids(sequences, tokenizer), **kwargs
+    )
 
 
 def draw_key_offsets(batch_size: int, space: int = KEY_OFFSET_SPACE) -> torch.LongTensor:
@@ -235,8 +266,8 @@ class BaseWatermark:
             num_return_sequences=n_samples,
             **generate_kwargs,
         )
-        return self.config.generation_tokenizer.batch_decode(
-            encoded, skip_special_tokens=True
+        return safe_batch_decode(
+            self.config.generation_tokenizer, encoded, skip_special_tokens=True
         )
 
     def generate_unwatermarked_batch(self, prompt: str, n_samples: int = 1) -> List[str]:
@@ -251,8 +282,8 @@ class BaseWatermark:
             num_return_sequences=n_samples,
             **generate_kwargs,
         )
-        return self.config.generation_tokenizer.batch_decode(
-            encoded, skip_special_tokens=True
+        return safe_batch_decode(
+            self.config.generation_tokenizer, encoded, skip_special_tokens=True
         )
 
     # ------------------------------------------------------------------

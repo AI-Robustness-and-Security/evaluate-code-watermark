@@ -21,31 +21,44 @@ from typing import Optional
 
 
 def decode_vocab_size(tokenizer) -> Optional[int]:
-    """Largest token id the tokenizer can decode, or None if unknown.
+    """First token id the tokenizer cannot decode (mask / clamp cutoff).
 
     Model output layers are often padded above the tokenizer (OpenCoder,
-    Qwen2.5). Sampling those pad ids is legal for the LM but SentencePiece
-    ``IdToPiece`` raises ``OUT_OF_RANGE`` when the stopping criteria tries
-    to decode them.
+    Qwen2.5). Sampling those pad ids is legal for the LM but OpenCoder's
+    SentencePiece ``IdToPiece`` raises ``OUT_OF_RANGE`` on decode.
+
+    Prefer ``len(tokenizer)`` over bare SentencePiece size: OpenCoder adds
+    specials above ``GetPieceSize()`` (96499) that still decode, while ids
+    at/above ``len(tokenizer)`` (96541) crash. Using the SP size alone is
+    safer for masking but ``len`` is the accurate undecodeable boundary.
     """
     if tokenizer is None:
         return None
+    candidates = []
+    try:
+        n = len(tokenizer)
+        if n:
+            candidates.append(int(n))
+    except TypeError:
+        pass
     sp = getattr(tokenizer, "sp_model", None)
     if sp is not None:
         for name in ("GetPieceSize", "vocab_size"):
             fn = getattr(sp, name, None)
             if callable(fn):
                 try:
-                    return int(fn())
+                    candidates.append(int(fn()))
+                    break
                 except TypeError:
                     continue
     n = getattr(tokenizer, "vocab_size", None)
-    if n is None:
-        try:
-            n = len(tokenizer)
-        except TypeError:
-            return None
-    return int(n)
+    if n is not None:
+        candidates.append(int(n))
+    if not candidates:
+        return None
+    # Largest reported size that is still fully decodable: for OpenCoder,
+    # len=96541 > SP=96499, and 96540 decodes while 96541 does not.
+    return max(candidates)
 
 
 class TransformersConfig:

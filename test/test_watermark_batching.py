@@ -368,6 +368,49 @@ class TestBatchSplitting(unittest.TestCase):
             _batch_sizes(20, -1)
 
 
+class TestSafeBatchDecode(unittest.TestCase):
+    def test_clamps_pad_ids_before_decode(self):
+        from watermark.base import clamp_undecodable_token_ids, safe_batch_decode
+
+        class _Tok:
+            pad_token_id = 0
+            vocab_size = 10
+
+            def __len__(self):
+                return 10
+
+            def batch_decode(self, ids, **kwargs):
+                for row in ids.tolist():
+                    for token_id in row:
+                        if token_id >= 10:
+                            raise IndexError("OUT_OF_RANGE")
+                return ["ok"] * len(ids)
+
+        sequences = torch.tensor([[1, 2, 99, 100], [3, 4, 5, 50]])
+        clamped = clamp_undecodable_token_ids(sequences, _Tok())
+        self.assertTrue(bool((clamped < 10).all()))
+        self.assertEqual(safe_batch_decode(_Tok(), sequences), ["ok", "ok"])
+
+
+class TestDecodeVocabSize(unittest.TestCase):
+    def test_prefers_len_over_sentencepiece_size(self):
+        from utils.transformers_config import decode_vocab_size
+
+        class _SP:
+            def GetPieceSize(self):
+                return 100
+
+        class _Tok:
+            sp_model = _SP()
+            vocab_size = 100
+
+            def __len__(self):
+                return 120
+
+        # OpenCoder-like: added specials above SP size still decode; cutoff is len.
+        self.assertEqual(decode_vocab_size(_Tok()), 120)
+
+
 class TestCacheVersion(unittest.TestCase):
     def test_generate_or_load_rejects_version_1(self):
         import json

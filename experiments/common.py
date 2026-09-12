@@ -32,7 +32,7 @@ from evaluation.dataset import (
     HumanEvalPackDataset,
     MBPPDataset,
 )
-from utils.transformers_config import TransformersConfig
+from utils.transformers_config import TransformersConfig, decode_vocab_size
 from watermark.auto_watermark import AutoWatermark
 
 ALGORITHM_NAMES = ["KGW", "SWEET", "SynthID", "Unbiased", "EXPEdit", "ITSEdit", "PF"]
@@ -341,19 +341,29 @@ def load_code_model(
         generation_config = getattr(model, "generation_config", None)
         if generation_config is not None:
             generation_config.pad_token_id = tokenizer.pad_token_id
+    model_vocab = _model_vocab_size(model, tokenizer)
+    decode_cutoff = decode_vocab_size(tokenizer)
+    gen_kwargs = dict(
+        max_new_tokens=max_new_tokens,
+        do_sample=do_sample,
+        temperature=temperature,
+        top_p=top_p,
+        pad_token_id=tokenizer.pad_token_id,
+    )
+    # OpenCoder/Qwen pad the LM head past the tokenizer; suppress those ids so
+    # unwatermarked sampling (and any processor that misses the logit mask)
+    # cannot emit pieces that crash SentencePiece on decode.
+    if decode_cutoff is not None and model_vocab > decode_cutoff:
+        gen_kwargs["suppress_tokens"] = list(range(decode_cutoff, model_vocab))
     return TransformersConfig(
         model=model,
         tokenizer=tokenizer,
         # Must match the model's logit dimension, not len(tokenizer). Models like
         # Qwen2.5 pad the output layer (151936) above the tokenizer length (151665),
         # so vocab-sized watermark tables indexed by sampled token ids overflow.
-        vocab_size=_model_vocab_size(model, tokenizer),
+        vocab_size=model_vocab,
         device=device,
-        max_new_tokens=max_new_tokens,
-        do_sample=do_sample,
-        temperature=temperature,
-        top_p=top_p,
-        pad_token_id=tokenizer.pad_token_id,
+        **gen_kwargs,
     )
 
 
