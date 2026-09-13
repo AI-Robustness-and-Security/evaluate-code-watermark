@@ -238,6 +238,8 @@ def run(args: argparse.Namespace) -> dict:
         prompt_mode=args.prompt_mode,
         language=args.language,
         library=args.library,
+        temperature=args.temperature,
+        top_p=args.top_p,
     )
 
     watermark = None

@@ -51,6 +51,25 @@ def prompt_mode_filename_suffix(prompt_mode: str) -> str:
     return f"_{mode}"
 
 
+# Eval defaults (see experiments.common --temperature / --top_p). Non-default
+# values get a path suffix so T=1.0 EXPEdit runs cannot silently reuse T=0.2 caches.
+DEFAULT_TEMPERATURE = 0.2
+DEFAULT_TOP_P = 0.95
+
+
+def sampling_filename_suffix(
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
+) -> str:
+    """Empty at defaults; else ``_T1`` / ``_T0.5_p0.9`` etc."""
+    parts: List[str] = []
+    if temperature is not None and abs(float(temperature) - DEFAULT_TEMPERATURE) > 1e-9:
+        parts.append(f"T{float(temperature):g}")
+    if top_p is not None and abs(float(top_p) - DEFAULT_TOP_P) > 1e-9:
+        parts.append(f"p{float(top_p):g}")
+    return ("_" + "_".join(parts)) if parts else ""
+
+
 def dataset_filename_slug(
     dataset: str,
     language: Optional[str] = None,
@@ -78,13 +97,19 @@ def build_cache_path(
     prompt_mode: str = PROMPT_MODE_COMPLETION,
     language: Optional[str] = None,
     library: Optional[str] = None,
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
 ) -> Path:
     if generations_path:
         return Path(generations_path)
     root = ensure_output_dir(Path(output_dir) / "generations")
     suffix = prompt_mode_filename_suffix(prompt_mode)
+    sample_suffix = sampling_filename_suffix(temperature, top_p)
     slug = dataset_filename_slug(dataset, language=language, library=library)
-    return root / f"{algorithm}_{slug}_{model_slug(model)}_n{n_samples}{suffix}.json"
+    return root / (
+        f"{algorithm}_{slug}_{model_slug(model)}_n{n_samples}"
+        f"{sample_suffix}{suffix}.json"
+    )
 
 
 def load_generations(path: str | Path) -> Dict[str, Any]:
@@ -251,6 +276,8 @@ def generate_or_load(
         prompt_mode=prompt_mode,
         language=language,
         library=library,
+        temperature=temperature,
+        top_p=top_p,
     )
 
     if reuse_generations and not force_regenerate and path.is_file():
@@ -280,6 +307,18 @@ def generate_or_load(
         if cached_mode != prompt_mode:
             raise ValueError(
                 f"Cache prompt_mode={cached_mode!r} != requested {prompt_mode!r}: {path}"
+            )
+        # Missing meta.temperature ⇒ legacy default 0.2 (same as CLI default).
+        cached_t = float(meta["temperature"]) if meta.get("temperature") is not None else DEFAULT_TEMPERATURE
+        cached_p = float(meta["top_p"]) if meta.get("top_p") is not None else DEFAULT_TOP_P
+        req_t = float(temperature) if temperature is not None else DEFAULT_TEMPERATURE
+        req_p = float(top_p) if top_p is not None else DEFAULT_TOP_P
+        if abs(cached_t - req_t) > 1e-9 or abs(cached_p - req_p) > 1e-9:
+            raise ValueError(
+                f"Cache sampling T={cached_t:g}/top_p={cached_p:g} != "
+                f"requested T={req_t:g}/top_p={req_p:g}: {path}. "
+                "Use a matching --temperature/--top_p, a separate "
+                "--generations_path, or --force_regenerate."
             )
         print(f"Reusing generations from {path}")
         return cache

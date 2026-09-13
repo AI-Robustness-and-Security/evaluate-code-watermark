@@ -445,6 +445,56 @@ class TestCacheVersion(unittest.TestCase):
                 )
             self.assertIn("Cache version", str(ctx.exception))
 
+    def test_sampling_suffix_and_temperature_mismatch(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from experiments.generation_cache import (
+            CACHE_VERSION,
+            build_cache_path,
+            generate_or_load,
+            sampling_filename_suffix,
+        )
+
+        self.assertEqual(sampling_filename_suffix(0.2, 0.95), "")
+        self.assertEqual(sampling_filename_suffix(1.0, 0.95), "_T1")
+        path = build_cache_path(
+            "outputs", "EXPEdit", "mbpp", "OpenCoder-1.5B-Instruct", 20,
+            temperature=1.0, top_p=0.95,
+        )
+        self.assertTrue(str(path).endswith("EXPEdit_mbpp_OpenCoder-1.5B-Instruct_n20_T1.json"))
+
+        payload = {
+            "meta": {
+                "cache_version": CACHE_VERSION,
+                "algorithm": "EXPEdit",
+                "dataset": "mbpp",
+                "n_samples": 2,
+                "prompt_mode": "completion",
+                "temperature": 0.2,
+                "top_p": 0.95,
+            },
+            "tasks": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cpath = Path(tmp) / "cache.json"
+            cpath.write_text(json.dumps(payload))
+            with self.assertRaises(ValueError) as ctx:
+                generate_or_load(
+                    watermark=None,
+                    dataset=None,
+                    algorithm="EXPEdit",
+                    dataset_name="mbpp",
+                    model="x",
+                    n_samples=2,
+                    generations_path=str(cpath),
+                    reuse_generations=True,
+                    temperature=1.0,
+                    top_p=0.95,
+                )
+            self.assertIn("sampling T=", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

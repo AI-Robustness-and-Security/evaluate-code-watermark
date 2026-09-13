@@ -2,7 +2,7 @@
     "algorithm_name": "EXPEdit",
     "pseudo_length": 100,
     "n_runs": 50,
-    "key": 42,
+    "key": 15485863,
     "p_threshold": 0.2,
     "top_k": 0
 }

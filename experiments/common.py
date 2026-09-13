@@ -163,7 +163,11 @@ def add_shared_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--temperature",
         type=float,
         default=0.2,
-        help="Sampling temperature for generation (code-watermark eval default 0.2).",
+        help=(
+            "Sampling temperature for generation (code-watermark eval default 0.2). "
+            "EXPEdit embeds almost no signal near T=0.2 (near one-hot); use T≈1.0 "
+            "for detectability studies. Non-default T/top_p get separate cache paths."
+        ),
     )
     parser.add_argument(
         "--top_p",

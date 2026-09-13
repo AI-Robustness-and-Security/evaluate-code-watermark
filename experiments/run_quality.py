@@ -222,11 +222,17 @@ def _pass1_judger_smoke(cache: Dict[str, Any], dataset=None) -> Dict[str, float]
 
 def _quality_json_name(args: argparse.Namespace) -> str:
     """Align with generation-cache stems: algorithm, dataset slug, model, n_samples."""
+    from experiments.generation_cache import sampling_filename_suffix
+
     slug = dataset_filename_slug(args.dataset, args.language, args.library)
     suffix = prompt_mode_filename_suffix(getattr(args, "prompt_mode", "completion"))
+    sample_suffix = sampling_filename_suffix(
+        getattr(args, "temperature", None),
+        getattr(args, "top_p", None),
+    )
     return (
         f"{args.algorithm}_{slug}_{model_slug(args.model)}"
-        f"_n{args.n_samples}_pass{suffix}.json"
+        f"_n{args.n_samples}_pass{sample_suffix}{suffix}.json"
     )
 
 
@@ -300,6 +306,8 @@ def run_quality(args: argparse.Namespace) -> dict:
         prompt_mode=args.prompt_mode,
         language=args.language,
         library=args.library,
+        temperature=args.temperature,
+        top_p=args.top_p,
     )
 
     payload: Dict[str, Any] = {

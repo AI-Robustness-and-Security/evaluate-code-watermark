@@ -201,6 +201,8 @@ class TestDetectabilityJsonFilename(unittest.TestCase):
             rule="best",
             target_fpr=0.01,
             prompt_mode="completion",
+            temperature=0.2,
+            top_p=0.95,
         )
         name = detectability_json_filename(args, {"threshold": 0.52})
         self.assertEqual(
@@ -252,6 +254,32 @@ class TestDetectabilityJsonFilename(unittest.TestCase):
         self.assertEqual(
             name,
             "SynthID_humanevalpack-cpp_starcoder2-7b_none_native_target_fpr0.01.json",
+        )
+
+    def test_temperature_suffix_for_non_default(self):
+        from argparse import Namespace
+        from experiments.run_detectability import detectability_json_filename
+
+        args = Namespace(
+            algorithm="EXPEdit",
+            dataset="mbpp",
+            model="infly/OpenCoder-1.5B-Instruct",
+            attack="none",
+            detector="native",
+            gof_test="kuiper",
+            threshold_mode="dynamic",
+            rule="target_fpr",
+            target_fpr=0.01,
+            prompt_mode="completion",
+            language=None,
+            library=None,
+            temperature=1.0,
+            top_p=0.95,
+        )
+        name = detectability_json_filename(args, {})
+        self.assertEqual(
+            name,
+            "EXPEdit_mbpp_OpenCoder-1.5B-Instruct_none_native_target_fpr0.01_T1.json",
         )
 
 

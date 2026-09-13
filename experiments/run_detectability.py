@@ -184,9 +184,15 @@ def metrics_output_tag(args: argparse.Namespace, metrics: dict) -> str:
 
 def detectability_json_filename(args: argparse.Namespace, metrics: dict) -> str:
     """Match generation-cache naming: include model, language/library, instruct suffix."""
+    from experiments.generation_cache import sampling_filename_suffix
+
     det_tag = args.detector if args.detector == "native" else f"gof-{args.gof_test}"
     rule_tag = metrics_output_tag(args, metrics)
     suffix = prompt_mode_filename_suffix(getattr(args, "prompt_mode", "completion"))
+    sample_suffix = sampling_filename_suffix(
+        getattr(args, "temperature", None),
+        getattr(args, "top_p", None),
+    )
     slug = dataset_filename_slug(
         args.dataset,
         language=getattr(args, "language", None),
@@ -194,7 +200,7 @@ def detectability_json_filename(args: argparse.Namespace, metrics: dict) -> str:
     )
     return (
         f"{args.algorithm}_{slug}_{model_slug(args.model)}"
-        f"_{args.attack}_{det_tag}_{rule_tag}{suffix}.json"
+        f"_{args.attack}_{det_tag}_{rule_tag}{sample_suffix}{suffix}.json"
     )
 
 
@@ -366,6 +372,8 @@ def run_detectability(args: argparse.Namespace) -> dict:
         prompt_mode=args.prompt_mode,
         language=args.language,
         library=args.library,
+        temperature=args.temperature,
+        top_p=args.top_p,
     )
 
     detect_watermark = maybe_wrap_gof(watermark, args)
