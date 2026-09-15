@@ -333,10 +333,19 @@ class SynthIDLogitsProcessor(LogitsProcessor):
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         """Process logits to add watermark."""
-        # No temperature here: the tournament reweighting keeps full support, so
-        # HF's own TemperatureLogitsWarper applies correctly afterwards. Scaling
-        # here too would apply temperature twice.
-        scores_processed = scores
+        # Tournament reweighting must run on the *sampling* distribution
+        # (after temperature). HF applies TemperatureLogitsWarper *after*
+        # LogitsProcessors, so we temper here, reweight, then multiply by T
+        # again: warper's ``scores / T`` recovers ``log(reweighted_probs)``.
+        # (Leaving reweighting on raw T=1 logits was crushing natural mass,
+        # e.g. ``def``≈0.92 → ~0 in favor of ``#`` / ``import``.)
+        temperature = float(
+            getattr(getattr(self.config, "transformers_config", None), "temperature", 1.0)
+            or 1.0
+        )
+        if temperature <= 0:
+            temperature = 1.0
+        scores_processed = scores.float() / temperature
         batch_size, vocab_size = scores.shape
 
         if self.config.top_k > 0:
@@ -352,12 +361,29 @@ class SynthIDLogitsProcessor(LogitsProcessor):
                 for _ in range(batch_size)
             ])
         
-        # Initialize state if needed
+        # Initialize state if needed. Seed the n-gram window from the prompt:
+        # zeros keyed the first watermarked tokens off a fake empty context.
         if self.state is None:
+            ctx_len = self.ngram_len - 1
+            if input_ids.shape[1] >= ctx_len:
+                context = input_ids[:, -ctx_len:].to(dtype=torch.int64)
+            else:
+                pad = torch.zeros(
+                    (batch_size, ctx_len - input_ids.shape[1]),
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                context = torch.cat(
+                    (pad, input_ids.to(dtype=torch.int64)), dim=1
+                )
             self.state = {
-                "context": torch.zeros((batch_size, self.ngram_len - 1), dtype=torch.int64, device=self.device),
-                "context_history": torch.zeros((batch_size, self.context_history_size), dtype=torch.int64, device=self.device),
-                "num_calls": 0
+                "context": context.clone(),
+                "context_history": torch.zeros(
+                    (batch_size, self.context_history_size),
+                    dtype=torch.int64,
+                    device=self.device,
+                ),
+                "num_calls": 0,
             }
         
         # Update context with last input token
@@ -390,9 +416,11 @@ class SynthIDLogitsProcessor(LogitsProcessor):
             )
             is_repeated = torch.tensor([False] * batch_size, device=self.device)
 
-        # Return original scores if context is repeated, otherwise return updated scores.
-        # return torch.where(is_repeated, scores, updated_scores) # THIS LINE WAS REMOVED.
-        # Both branches are expressed over the (batch, top_k) candidate set. THE FOLLOWING LINES WERE ADDED.
+        # updated_scores are log(reweighted_probs) over the candidate set.
+        # Scale by T so HF's TemperatureLogitsWarper yields those log-probs.
+        updated_scores = updated_scores * temperature
+
+        # Repeated contexts skip the watermark: keep raw logits (HF will /T).
         original_top_k = torch.gather(scores, 1, top_k_indices)
         chosen_top_k = torch.where(is_repeated, original_top_k, updated_scores)
 
