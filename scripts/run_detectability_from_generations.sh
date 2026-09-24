@@ -17,6 +17,11 @@
 #   DETECT_SAMPLE_INDEX  default: 0
 #   SKIP_EXISTING    if 1, skip when clean detectability JSON already has
 #                    detect_sample_index matching DETECT_SAMPLE_INDEX
+#
+# Sampling: each cache's meta.temperature / meta.top_p are passed through so
+# T=0.6 / T=1.0 caches write *_T0.6 / *_T1 detect JSON (not the T=0.2 default).
+# Missing meta fields default to 0.2 / 0.95. Extra CLI args after the script
+# name still override (argparse last-wins) if you need to force a value.
 
 set -euo pipefail
 
@@ -76,6 +81,12 @@ emit(
     "--max_samples", max(len(tasks), 1),
     "--generations_path", str(p),
 )
+# Match cache sampling so generate_or_load accepts the file and outputs get
+# *_T0.6 / *_T1 suffixes (defaults match experiments.common / generation_cache).
+temperature = meta.get("temperature")
+top_p = meta.get("top_p")
+emit("--temperature", 0.2 if temperature is None else temperature)
+emit("--top_p", 0.95 if top_p is None else top_p)
 if meta.get("library"):
     emit("--library", meta["library"])
 if meta.get("language"):
@@ -122,6 +133,10 @@ args.threshold_mode = "dynamic"
 args.prompt_mode = meta.get("prompt_mode") or "completion"
 args.language = meta.get("language")
 args.library = meta.get("library")
+args.temperature = (
+    0.2 if meta.get("temperature") is None else float(meta["temperature"])
+)
+args.top_p = 0.95 if meta.get("top_p") is None else float(meta["top_p"])
 
 metrics = {"threshold": 0.0}
 out = detect_dir / detectability_json_filename(args, metrics)

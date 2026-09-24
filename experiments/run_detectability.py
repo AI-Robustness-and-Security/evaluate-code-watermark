@@ -22,8 +22,12 @@ Detection matches MarkLLM ``WatermarkedTextDetectionPipeline``:
 score **prompt-stripped completions** (do not re-prepend the prompt).
 
 Modes via --attack:
-  none            clean WM vs unWM detection scores
-  word_deletion   apply WordDeletion on cached completions before detect
+  none                clean WM vs unWM detection scores
+  word_deletion       WordDeletion on cached completions
+  whitespace          spacing / blank-line formatting noise
+  identifier_rename   rename locals (Python ``ast``; light heuristics elsewhere)
+  dead_code           insert no-ops / dead branches
+  llm_refactor        OpenAI refactor (needs OPENAI_API_KEY; slower / costlier)
 
 Detectors via --detector / --detector_type:
   native   watermark.detect_watermark (default)
@@ -47,6 +51,12 @@ from evaluation.tools.success_rate_calculator import (
     FundamentalSuccessRateCalculator,
 )
 from evaluation.tools.text_editor import TextEditor, WordDeletion
+from evaluation.tools.code_attack_editors import (
+    CodeWhitespaceEditor,
+    DeadCodeEditor,
+    IdentifierRenameEditor,
+    LLMCodeRefactorEditor,
+)
 from experiments.common import (
     add_shared_args,
     chdir_project_root,
@@ -65,7 +75,14 @@ from experiments.generation_cache import (
     prompt_mode_filename_suffix,
 )
 
-ATTACK_CHOICES = ["none", "word_deletion"]
+ATTACK_CHOICES = [
+    "none",
+    "word_deletion",
+    "whitespace",
+    "identifier_rename",
+    "dead_code",
+    "llm_refactor",
+]
 DETECTOR_CHOICES = ["native", "gof"]
 THRESHOLD_MODE_CHOICES = ["dynamic", "fixed"]
 METRIC_LABELS = ["TPR", "F1", "FPR", "ACC"]
@@ -235,13 +252,47 @@ def add_threshold_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def build_attack_editors(attack: str, deletion_ratio: float) -> List[TextEditor]:
+def build_attack_editors(
+    attack: str,
+    deletion_ratio: float = 0.1,
+    *,
+    language: Optional[str] = None,
+    attack_seed: int = 0,
+    rename_frac: float = 0.8,
+    dead_code_inserts: int = 2,
+    whitespace_intensity: float = 0.5,
+    llm_model: str = "gpt-3.5-turbo",
+) -> List[TextEditor]:
     """Editors applied to *cached* completions (already TruncateTask'd)."""
     editors: List[TextEditor] = []
     if attack == "none":
         return editors
     if attack == "word_deletion":
         editors.append(WordDeletion(ratio=deletion_ratio))
+        return editors
+    if attack == "whitespace":
+        editors.append(
+            CodeWhitespaceEditor(seed=attack_seed, intensity=whitespace_intensity)
+        )
+        return editors
+    if attack == "identifier_rename":
+        editors.append(
+            IdentifierRenameEditor(
+                seed=attack_seed, rename_frac=rename_frac, language=language
+            )
+        )
+        return editors
+    if attack == "dead_code":
+        editors.append(
+            DeadCodeEditor(
+                seed=attack_seed, n_inserts=dead_code_inserts, language=language
+            )
+        )
+        return editors
+    if attack == "llm_refactor":
+        editors.append(
+            LLMCodeRefactorEditor(openai_model=llm_model, language=language)
+        )
         return editors
     raise ValueError(f"Unknown attack '{attack}'. Choose from {ATTACK_CHOICES}.")
 
@@ -377,7 +428,18 @@ def run_detectability(args: argparse.Namespace) -> dict:
     )
 
     detect_watermark = maybe_wrap_gof(watermark, args)
-    attack_editors = build_attack_editors(args.attack, args.deletion_ratio)
+    attack_editors = build_attack_editors(
+        args.attack,
+        args.deletion_ratio,
+        language=args.language,
+        attack_seed=(
+            args.attack_seed if getattr(args, "attack_seed", None) is not None else args.seed
+        ),
+        rename_frac=getattr(args, "rename_frac", 0.8),
+        dead_code_inserts=getattr(args, "dead_code_inserts", 2),
+        whitespace_intensity=getattr(args, "whitespace_intensity", 0.5),
+        llm_model=getattr(args, "llm_model", "gpt-3.5-turbo"),
+    )
 
     wm_scores: List[float] = []
     unwm_scores: List[float] = []
@@ -424,6 +486,22 @@ def run_detectability(args: argparse.Namespace) -> dict:
         "rq": "RQ2",
         "mode": mode,
         "attack": args.attack,
+        "deletion_ratio": args.deletion_ratio if args.attack == "word_deletion" else None,
+        "attack_seed": (
+            args.attack_seed if getattr(args, "attack_seed", None) is not None else args.seed
+        ),
+        "whitespace_intensity": getattr(args, "whitespace_intensity", None)
+        if args.attack == "whitespace"
+        else None,
+        "rename_frac": getattr(args, "rename_frac", None)
+        if args.attack == "identifier_rename"
+        else None,
+        "dead_code_inserts": getattr(args, "dead_code_inserts", None)
+        if args.attack == "dead_code"
+        else None,
+        "llm_model": getattr(args, "llm_model", None)
+        if args.attack == "llm_refactor"
+        else None,
         "detector": args.detector,
         "gof_test": args.gof_test if args.detector == "gof" else None,
         "gof_alpha": args.gof_alpha if args.detector == "gof" else None,
@@ -478,13 +556,46 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default="none",
         choices=ATTACK_CHOICES,
-        help="Edit attack applied before detection (none = clean).",
+        help=(
+            "Attack before detection: none | word_deletion | whitespace | "
+            "identifier_rename | dead_code | llm_refactor."
+        ),
     )
     parser.add_argument(
         "--deletion_ratio",
         type=float,
         default=0.1,
         help="WordDeletion ratio when --attack word_deletion.",
+    )
+    parser.add_argument(
+        "--attack_seed",
+        type=int,
+        default=None,
+        help="RNG seed for code attacks (default: --seed).",
+    )
+    parser.add_argument(
+        "--whitespace_intensity",
+        type=float,
+        default=0.5,
+        help="Aggressiveness of --attack whitespace in [0, 1].",
+    )
+    parser.add_argument(
+        "--rename_frac",
+        type=float,
+        default=0.8,
+        help="Fraction of renamable locals for --attack identifier_rename.",
+    )
+    parser.add_argument(
+        "--dead_code_inserts",
+        type=int,
+        default=2,
+        help="Number of no-op inserts for --attack dead_code.",
+    )
+    parser.add_argument(
+        "--llm_model",
+        type=str,
+        default="gpt-3.5-turbo",
+        help="OpenAI chat model for --attack llm_refactor (needs OPENAI_API_KEY).",
     )
     parser.add_argument(
         "--detector_type",

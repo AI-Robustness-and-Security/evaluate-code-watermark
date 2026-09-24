@@ -15,6 +15,13 @@ env/
 dist/
 build/
 
+# Devcontainer, hidden files, and cursor related files
+.devcontainer/
+.devcontainer/devcontainer.json
+
+.cursor/rules/
+docs/
+
 # Cython build artifacts (EXPEdit / ITSEdit)
 # Root-level build/ from setup.py; also build/ under each method's cython_files/
 # Keep tracked levenshtein.c sources; ignore build dirs and compiled extensions.
@@ -32,6 +39,7 @@ watermark/**/cython_files/*.html
 
 # Local experiment outputs (optional keep — ignore generated runs)
 outputs/**/*.json
+outputs/**/*.jsonl
 outputs/**/*.csv
 outputs/**/*.png
 !outputs/**/.gitkeep
@@ -47,3 +55,7 @@ dataset/ds1000/__pycache__/
 # OS
 .DS_Store
 Thumbs.db
+
+# temporary script files
+*.sh
+*.png

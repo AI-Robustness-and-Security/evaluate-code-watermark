@@ -254,7 +254,20 @@ def run(args: argparse.Namespace) -> dict:
         )
         watermark = load_watermark(args.algorithm, transformers_config, args.config_path)
         detect_watermark = maybe_wrap_gof(watermark, args)
-        attack_editors = build_attack_editors(args.attack, args.deletion_ratio)
+        attack_editors = build_attack_editors(
+            args.attack,
+            args.deletion_ratio,
+            language=args.language,
+            attack_seed=(
+                args.attack_seed
+                if getattr(args, "attack_seed", None) is not None
+                else args.seed
+            ),
+            rename_frac=getattr(args, "rename_frac", 0.8),
+            dead_code_inserts=getattr(args, "dead_code_inserts", 2),
+            whitespace_intensity=getattr(args, "whitespace_intensity", 0.5),
+            llm_model=getattr(args, "llm_model", "gpt-3.5-turbo"),
+        )
 
         tokenizer = transformers_config.tokenizer
         t0 = time.time()
@@ -420,13 +433,46 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default="none",
         choices=ATTACK_CHOICES,
-        help="Edit attack applied before detection (none = clean).",
+        help=(
+            "Attack before detection: none | word_deletion | whitespace | "
+            "identifier_rename | dead_code | llm_refactor."
+        ),
     )
     parser.add_argument(
         "--deletion_ratio",
         type=float,
         default=0.1,
         help="WordDeletion ratio when --attack word_deletion.",
+    )
+    parser.add_argument(
+        "--attack_seed",
+        type=int,
+        default=None,
+        help="RNG seed for code attacks (default: --seed).",
+    )
+    parser.add_argument(
+        "--whitespace_intensity",
+        type=float,
+        default=0.5,
+        help="Aggressiveness of --attack whitespace in [0, 1].",
+    )
+    parser.add_argument(
+        "--rename_frac",
+        type=float,
+        default=0.8,
+        help="Fraction of renamable locals for --attack identifier_rename.",
+    )
+    parser.add_argument(
+        "--dead_code_inserts",
+        type=int,
+        default=2,
+        help="Number of no-op inserts for --attack dead_code.",
+    )
+    parser.add_argument(
+        "--llm_model",
+        type=str,
+        default="gpt-3.5-turbo",
+        help="OpenAI chat model for --attack llm_refactor (needs OPENAI_API_KEY).",
     )
     parser.add_argument(
         "--detector_type",
