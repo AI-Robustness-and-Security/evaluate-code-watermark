@@ -42,6 +42,7 @@ outputs/**/*.json
 outputs/**/*.jsonl
 outputs/**/*.csv
 outputs/**/*.png
+outputs/logs
 !outputs/**/.gitkeep
 
 # Downloaded HumanEvalPack / DS-1000 corpora (do not commit)
@@ -59,3 +60,12 @@ Thumbs.db
 # temporary script files
 *.sh
 *.png
+scripts/trace_expedit_temperature.py
+temp_synthid_generate_topk40.py
+
+# notebooks, tables, figures
+notebooks/figures/
+notebooks/paper_main_results.ipynb
+notebooks/paper_main_results.py
+figures/
+tables/

@@ -105,6 +105,31 @@ class TestCodeCompletion(unittest.TestCase):
         self.assertEqual(out, "    return a + b;\n}")
         self.assertNotIn("unused", out)
 
+    def test_remove_last_block_js_stops_at_comment_only_closer(self):
+        # Arrow functions close with "};". The semicolon is not a second body.
+        body = (
+            "  // Your code here\n"
+            "};\n"
+            "  const sum = numbers.reduce((a, b) => a + b, 0);\n"
+            "  return [sum, 1];\n"
+            "}\n"
+        )
+        out = remove_last_block(body, "js")
+        self.assertEqual(out, "  // Your code here\n}")
+
+    def test_remove_last_block_js_keeps_comment_before_real_body(self):
+        body = (
+            "  // sum the numbers\n"
+            "  const sum = 1;\n"
+            "  return sum;\n"
+            "}\n"
+            "function extra() { return 0; }\n"
+        )
+        out = postprocess_completion(body, "humanevalpack", language="js")
+        self.assertIn("// sum the numbers", out)
+        self.assertIn("return sum", out)
+        self.assertNotIn("function extra", out)
+
     def test_remove_last_block_java_class_and_method(self):
         # open_brackets starts at 2 (class + method); two closers finish the unit.
         body = "        return a + b;\n    }\n}\nclass Extra {}\n"
