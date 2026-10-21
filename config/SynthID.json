@@ -1,5 +1,5 @@
 {
-    "_comment_g_distribution": "uniform = continuous SynthID (default; required for --detector gof). To fall back to original MarkLLM discrete SynthID, set g_distribution to bernoulli and use --detector native.",
+    "_comment": "top_k 40 bounds the tournament to the top 40 tokens of the tempered distribution. per_sample_keys gives every sampled sequence its own key offset, matching how PF, Unbiased and EXPEdit key their samples.",
     "algorithm_name": "SynthID",
     "ngram_len": 5,
     "keys": [
@@ -15,5 +15,6 @@
     "context_history_size": 1024,
     "detector_type": "mean",
     "threshold": 0.52,
-    "top_k": 0
+    "top_k": 40,
+    "per_sample_keys": true
 }

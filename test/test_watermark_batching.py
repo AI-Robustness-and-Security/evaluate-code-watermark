@@ -65,8 +65,8 @@ def _unbiased_processor(temperature: float = 0.2, top_p: float = 0.95) -> Unbias
     return UnbiasedLogitsProcessor(config, UnbiasedUtils(config))
 
 
-def _synthid_processor(temperature: float = 0.2) -> SynthIDLogitsProcessor:
-    config = SynthIDConfig("config/SynthID.json", _transformers_config(temperature))
+def _synthid_processor(temperature: float = 0.2, **overrides) -> SynthIDLogitsProcessor:
+    config = SynthIDConfig("config/SynthID.json", _transformers_config(temperature), **overrides)
     return SynthIDLogitsProcessor(config, SynthIDUtils(config))
 
 
@@ -317,6 +317,55 @@ class TestSamplingTemperature(unittest.TestCase):
 
     def test_synthid_config_has_no_temperature_of_its_own(self):
         self.assertFalse(hasattr(_synthid_processor().config, "temperature"))
+
+
+class TestSynthIDPerSampleKeys(unittest.TestCase):
+    """SynthID reweights rather than emitting a one-hot, so a shared key does not
+    make samples identical, but it gives every sample of a prompt the same g-values."""
+
+    def test_shared_key_is_the_default(self):
+        processor = _synthid_processor()
+        processor.preprocess(20)
+        self.assertIsNone(processor.key_offsets)
+
+    def test_per_sample_keys_draw_one_offset_per_row(self):
+        processor = _synthid_processor(per_sample_keys=True)
+        torch.manual_seed(7)
+        processor.preprocess(20)
+        self.assertEqual(len(processor.key_offsets), 20)
+        self.assertGreater(len(set(processor.key_offsets.tolist())), 1)
+
+    def test_rows_get_different_reweighting(self):
+        input_ids, scores = _identical_rows(8, _diverse_logits())
+
+        shared = _synthid_processor()
+        shared.preprocess(8)
+        out = shared(input_ids, scores.clone())
+        self.assertTrue(all(torch.allclose(out[0], row) for row in out))
+
+        keyed = _synthid_processor(per_sample_keys=True)
+        torch.manual_seed(7)
+        keyed.preprocess(8)
+        out = keyed(input_ids, scores.clone())
+        self.assertFalse(all(torch.allclose(out[0], row) for row in out))
+
+    def test_offset_zero_reproduces_the_shared_key(self):
+        ids = torch.arange(12, dtype=torch.long).unsqueeze(0)
+        shared = _synthid_processor()
+        keyed = _synthid_processor(per_sample_keys=True)
+        keyed.set_key_offsets([0])
+        self.assertTrue(torch.equal(shared.compute_g_values(ids), keyed.compute_g_values(ids)))
+
+    def test_detector_g_values_follow_the_offset(self):
+        ids = torch.arange(12, dtype=torch.long).unsqueeze(0)
+        processor = _synthid_processor(per_sample_keys=True)
+        processor.set_key_offsets([123])
+        right = processor.compute_g_values(ids)
+        processor.set_key_offsets([456])
+        wrong = processor.compute_g_values(ids)
+        self.assertFalse(torch.equal(right, wrong))
+        processor.set_key_offsets([123])
+        self.assertTrue(torch.equal(right, processor.compute_g_values(ids)))
 
 
 class TestProcessorState(unittest.TestCase):

@@ -158,42 +158,426 @@ def _strip_fence(text: str) -> str:
     return t
 
 
-class CodeWhitespaceEditor(TextEditor):
-    """Perturb whitespace / light formatting without changing tokens' letters.
+# ---------------------------------------------------------------------------
+# Lightweight lexer shared by the whitespace and brace-language dead-code
+# editors. It only has to be right about token *boundaries*: string, char,
+# template and regex literals, comments and preprocessor lines are opaque, and
+# multi-character operators are matched longest-first so that spacing is only
+# ever added *between* tokens.
+#
+# Token kinds: "nl" (one newline), "ws" (spaces/tabs), "comment", "lit"
+# (opaque literal or preprocessor line), "op" (operator that may be spaced),
+# "punct" (any other punctuation), "word" (identifier, keyword or number).
+# ---------------------------------------------------------------------------
 
-    Language-agnostic string edits: blank lines, spaces around operators and
-    punctuation. Preserves non-space characters in order (watermark-relevant
-    identifier spelling stays intact; alignment / n-grams still shift).
+_SPACEABLE_OPS = {
+    "python": [
+        "**=", "//=", ">>=", "<<=", "->", ":=", "==", "!=", "<=", ">=", "<<", ">>",
+        "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@=", "**", "//",
+        "+", "-", "*", "/", "%", "<", ">", "=", "&", "|", "^", "~",
+    ],
+    "cpp": [
+        "<<=", ">>=", "<=>", "->", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
+        "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "++", "--",
+        "+", "-", "*", "/", "%", "<", ">", "=", "&", "|", "^", "!", "~",
+    ],
+    "java": [
+        ">>>=", "<<=", ">>=", ">>>", "->", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
+        "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "++", "--",
+        "+", "-", "*", "/", "%", "<", ">", "=", "&", "|", "^", "!", "~",
+    ],
+    "js": [
+        ">>>=", "**=", "&&=", "||=", "===", "!==", "<<=", ">>=", ">>>", "=>", "==", "!=",
+        "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
+        "^=", "**", "++", "--",
+        "+", "-", "*", "/", "%", "<", ">", "=", "&", "|", "^", "!", "~",
+    ],
+}
+# Matched before the operators above so they are never split or spaced.
+_ATOMS = {
+    "python": ["..."],
+    "cpp": ["->*", "...", "::", ".*"],
+    "java": ["...", "::"],
+    "js": ["??=", "...", "?.", "??"],
+}
+_JS_REGEX_AFTER_WORDS = {
+    "return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
+    "throw", "case", "do", "else", "yield", "await",
+}
+_PY_STRING_PREFIXES = {"r", "u", "b", "f", "t", "br", "rb", "fr", "rf", "tr", "rt"}
+_CPP_STRING_PREFIXES = {"L", "u", "U", "u8"}
+_CPP_RAW_PREFIXES = {"R", "LR", "uR", "UR", "u8R"}
+_WORD_RE = re.compile(r"[^\W\d]\w*|\$[\w$]*", re.UNICODE)
+
+
+def _lexer_language(lang: str) -> str:
+    if _is_python(lang):
+        return "python"
+    if lang in ("js", "javascript"):
+        return "js"
+    if lang in ("cpp", "c++", "c"):
+        return "cpp"
+    if lang == "java":
+        return "java"
+    return "cpp"
+
+
+def _scan_quoted(text: str, i: int, quote: str) -> int:
+    """End index of a quoted literal starting at ``i`` (on the opening quote).
+
+    Stops before an unescaped newline when the literal is unterminated, so a
+    truncated completion never swallows the rest of the text.
+    """
+    n = len(text)
+    j = i + len(quote)
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if text.startswith(quote, j):
+            return j + len(quote)
+        if c == "\n" and len(quote) == 1:
+            return j
+        j += 1
+    return n
+
+
+def _scan_template(text: str, i: int) -> int:
+    """End of a JS template literal; ``${ ... }`` may nest further templates."""
+    n = len(text)
+    j = i + 1
+    depth = 0
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if depth == 0 and c == "`":
+            return j + 1
+        if c == "$" and j + 1 < n and text[j + 1] == "{":
+            depth += 1
+            j += 2
+            continue
+        if depth > 0 and c == "}":
+            depth -= 1
+        j += 1
+    return n
+
+
+def _scan_number(text: str, i: int) -> int:
+    n = len(text)
+    j = i
+    is_hex = text.startswith(("0x", "0X"), i)
+    exp_chars = "pP" if is_hex else "eE"
+    while j < n:
+        c = text[j]
+        if c.isalnum() or c in "_.":
+            j += 1
+        elif c == "'" and j + 1 < n and text[j + 1].isalnum():
+            j += 1  # C++14 digit separator
+        elif c in "+-" and text[j - 1] in exp_chars:
+            j += 1
+        else:
+            break
+    return j
+
+
+def _scan_js_regex(text: str, i: int) -> Optional[int]:
+    """End of a regex literal starting at ``/``, or None if it is not one."""
+    n = len(text)
+    j = i + 1
+    in_class = False
+    while j < n:
+        c = text[j]
+        if c == "\n":
+            return None
+        if c == "\\":
+            j += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            j += 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            return j
+        j += 1
+    return None
+
+
+def _lex_code(text: str, lang: str) -> List[Tuple[str, str]]:
+    lex = _lexer_language(lang)
+    ops = sorted(_SPACEABLE_OPS[lex], key=len, reverse=True)
+    atoms = sorted(_ATOMS[lex], key=len, reverse=True)
+    toks: List[Tuple[str, str]] = []
+    n = len(text)
+    i = 0
+    at_line_start = True
+    last_sig: Optional[Tuple[str, str]] = None
+
+    def emit(kind: str, value: str) -> None:
+        nonlocal last_sig
+        toks.append((kind, value))
+        if kind not in ("ws", "nl", "comment"):
+            last_sig = (kind, value)
+
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            emit("nl", c)
+            i += 1
+            at_line_start = True
+            continue
+        if c in " \t\f\v":
+            j = i
+            while j < n and text[j] in " \t\f\v":
+                j += 1
+            emit("ws", text[i:j])
+            i = j
+            continue
+        line_start, at_line_start = at_line_start, False
+
+        # Comments
+        if lex == "python" and c == "#":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            emit("comment", text[i:j])
+            i = j
+            continue
+        if lex != "python" and text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            emit("comment", text[i:j])
+            i = j
+            continue
+        if lex != "python" and text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            emit("comment", text[i:j])
+            i = j
+            continue
+        # C/C++ preprocessor line, including backslash continuations
+        if lex == "cpp" and c == "#" and line_start:
+            j = i
+            while True:
+                k = text.find("\n", j)
+                if k < 0:
+                    j = n
+                    break
+                if text[k - 1] == "\\":
+                    j = k + 1
+                    continue
+                j = k
+                break
+            emit("lit", text[i:j])
+            i = j
+            continue
+
+        # Words, possibly a string prefix
+        m = _WORD_RE.match(text, i)
+        if m:
+            word = m.group(0)
+            j = m.end()
+            nxt = text[j] if j < n else ""
+            if nxt in "\"'":
+                if lex == "python" and word.lower() in _PY_STRING_PREFIXES:
+                    quote = nxt * 3 if text.startswith(nxt * 3, j) else nxt
+                    end = _scan_quoted(text, j, quote)
+                    emit("lit", text[i:end])
+                    i = end
+                    continue
+                if lex == "cpp" and word in _CPP_RAW_PREFIXES and nxt == '"':
+                    k = text.find("(", j)
+                    delim = text[j + 1:k] if k >= 0 else ""
+                    end = text.find(")" + delim + '"', k) if k >= 0 else -1
+                    end = n if end < 0 else end + len(delim) + 2
+                    emit("lit", text[i:end])
+                    i = end
+                    continue
+                if lex == "cpp" and word in _CPP_STRING_PREFIXES:
+                    end = _scan_quoted(text, j, nxt)
+                    emit("lit", text[i:end])
+                    i = end
+                    continue
+            emit("word", word)
+            i = j
+            continue
+        if c.isdigit() or (c == "." and i + 1 < n and text[i + 1].isdigit()):
+            j = _scan_number(text, i)
+            emit("word", text[i:j])
+            i = j
+            continue
+
+        # Strings, chars, templates
+        if c in "\"'":
+            triple = c * 3
+            quote = triple if lex in ("python", "java") and text.startswith(triple, i) else c
+            end = _scan_quoted(text, i, quote)
+            emit("lit", text[i:end])
+            i = end
+            continue
+        if lex == "js" and c == "`":
+            end = _scan_template(text, i)
+            emit("lit", text[i:end])
+            i = end
+            continue
+        if lex == "js" and c == "/":
+            prev = last_sig
+            regex_ok = (
+                prev is None
+                or (prev[0] in ("op", "punct") and prev[1] not in (")", "]", "}"))
+                or (prev[0] == "word" and prev[1] in _JS_REGEX_AFTER_WORDS)
+            )
+            if regex_ok:
+                end = _scan_js_regex(text, i)
+                if end is not None:
+                    emit("lit", text[i:end])
+                    i = end
+                    continue
+
+        atom = next((a for a in atoms if text.startswith(a, i)), None)
+        if atom:
+            emit("punct", atom)
+            i += len(atom)
+            continue
+        op = next((o for o in ops if text.startswith(o, i)), None)
+        if op:
+            emit("op", op)
+            i += len(op)
+            continue
+        emit("punct", c)
+        i += 1
+    return toks
+
+
+def _join(toks: Sequence[Tuple[str, str]]) -> str:
+    return "".join(value for _, value in toks)
+
+
+class CodeWhitespaceEditor(TextEditor):
+    """Perturb insignificant whitespace without changing the token sequence.
+
+    Edits blank lines and adds spaces around whole operators and after commas
+    and semicolons. String, char, template and regex literals, comments,
+    preprocessor lines, indentation and line continuations are never touched,
+    and multi-character operators (``**``, ``++``, ``->``, ``>>=``, ...) are
+    never split, so the program parses to the same tokens. The watermark sees
+    different tokenizer pieces and shifted n-grams.
     """
 
-    def __init__(self, seed: int = 0, intensity: float = 0.5) -> None:
+    def __init__(
+        self,
+        seed: int = 0,
+        intensity: float = 0.5,
+        language: Optional[str] = None,
+    ) -> None:
         self.rng = random.Random(seed)
         self.intensity = max(0.0, min(1.0, float(intensity)))
+        self.language = language
 
     def edit(self, text: str, reference=None) -> str:
         if not text or self.intensity <= 0:
             return text
-        out = text.replace("\r\n", "\n").replace("\r", "\n")
-        # Collapse runs of blank lines, then maybe re-insert one.
-        out = re.sub(r"\n{3,}", "\n\n", out)
+        lang = _infer_language(self.language, reference)
+        toks = _lex_code(text.replace("\r\n", "\n").replace("\r", "\n"), lang)
+        toks = self._collapse_blank_runs(toks, max_newlines=2)
         if self.rng.random() < self.intensity:
-            out = re.sub(r"\n{2}", "\n", out, count=self.rng.randint(1, 3))
+            toks = self._drop_blank_lines(toks, self.rng.randint(1, 3))
         if self.rng.random() < self.intensity:
-            # Insert a blank line after a random non-empty line.
-            lines = out.split("\n")
-            idxs = [i for i, ln in enumerate(lines[:-1]) if ln.strip()]
-            if idxs:
-                i = self.rng.choice(idxs)
-                if lines[i + 1].strip():
-                    lines.insert(i + 1, "")
-                out = "\n".join(lines)
-        # Spaces around common operators / punctuation (skip if already spaced).
+            toks = self._insert_blank_line(toks)
         if self.rng.random() < self.intensity:
-            out = re.sub(r"([^\s])([=+\-*/%<>!&|^])([^\s=])", r"\1 \2 \3", out)
+            toks = self._space_around(toks, lambda k, v: k == "op", before=True)
         if self.rng.random() < self.intensity * 0.7:
-            out = re.sub(r",(\S)", r", \1", out)
+            toks = self._space_around(toks, lambda k, v: k == "punct" and v == ",", before=False)
         if self.rng.random() < self.intensity * 0.5:
-            out = re.sub(r";(\S)", r"; \1", out)
+            toks = self._space_around(toks, lambda k, v: k == "punct" and v == ";", before=False)
+        return _join(toks)
+
+    @staticmethod
+    def _blank_run_end(toks, i: int) -> Tuple[int, int]:
+        """From a newline at ``i``, the end of the run of blank lines and its newline count."""
+        j, count = i, 0
+        while j < len(toks):
+            kind = toks[j][0]
+            if kind == "nl":
+                count += 1
+                j += 1
+            elif kind == "ws" and j + 1 < len(toks) and toks[j + 1][0] == "nl":
+                j += 1
+            else:
+                break
+        return j, count
+
+    def _collapse_blank_runs(self, toks, max_newlines: int):
+        out, i = [], 0
+        while i < len(toks):
+            if toks[i][0] != "nl":
+                out.append(toks[i])
+                i += 1
+                continue
+            j, count = self._blank_run_end(toks, i)
+            if count > max_newlines:
+                out.extend([("nl", "\n")] * max_newlines)
+            else:
+                out.extend(toks[i:j])
+            i = j
+        return out
+
+    def _drop_blank_lines(self, toks, limit: int):
+        out, i, dropped = [], 0, 0
+        while i < len(toks):
+            if toks[i][0] != "nl":
+                out.append(toks[i])
+                i += 1
+                continue
+            j, count = self._blank_run_end(toks, i)
+            if count >= 2 and dropped < limit:
+                out.extend([("nl", "\n")] * (count - 1))
+                dropped += 1
+            else:
+                out.extend(toks[i:j])
+            i = j
+        return out
+
+    def _insert_blank_line(self, toks):
+        """Add an empty line between two non-empty code lines."""
+
+        def neighbour(i: int, step: int):
+            j = i + step
+            while 0 <= j < len(toks) and toks[j][0] == "ws":
+                j += step
+            return toks[j] if 0 <= j < len(toks) else None
+
+        spots = []
+        for i, (kind, _) in enumerate(toks):
+            if kind != "nl":
+                continue
+            prev, nxt = neighbour(i, -1), neighbour(i, 1)
+            if prev is None or nxt is None or prev[0] == "nl" or nxt[0] == "nl":
+                continue
+            if prev == ("punct", "\\"):
+                continue  # explicit line continuation
+            spots.append(i)
+        if not spots:
+            return toks
+        i = self.rng.choice(spots)
+        return toks[: i + 1] + [("nl", "\n")] + toks[i + 1:]
+
+    @staticmethod
+    def _space_around(toks, match, before: bool):
+        out = []
+        for i, (kind, value) in enumerate(toks):
+            if match(kind, value):
+                if before and out and out[-1][0] not in ("ws", "nl"):
+                    out.append(("ws", " "))
+                out.append((kind, value))
+                if i + 1 < len(toks) and toks[i + 1][0] not in ("ws", "nl"):
+                    out.append(("ws", " "))
+            else:
+                out.append((kind, value))
         return out
 
 
@@ -387,40 +771,96 @@ class DeadCodeEditor(TextEditor):
             return text
         return _unwrap_python_body(new_src, wrapped)
 
+    _BRACE_SNIPPETS = {
+        "cpp": ["/* wm_noop */", "if (false) { }", "{ int wm_dead = 0; (void)wm_dead; }"],
+        "java": ["/* wm_noop */", "if (false) { }", "{ int wm_dead = 0; }"],
+        "js": ["/* wm_noop */", "if (false) { }", "{ let wm_dead = 0; }"],
+    }
+    # Words that make a following ``{`` a statement block rather than an
+    # initializer, object literal or class/struct body.
+    _BLOCK_OPENER_WORDS = {"else", "do", "try", "finally"}
+    # A dead statement must not separate these from what precedes them.
+    _CONTINUATION_WORDS = {"else", "catch", "finally", "while", "case", "default"}
+
     def _edit_brace(self, text: str, lang: str) -> str:
-        lines = text.split("\n")
-        if not lines:
+        lex = _lexer_language(lang)
+        toks = _lex_code(text, lex)
+        spots = self._statement_boundaries(toks)
+        if not spots:
             return text
-        # Prefer inserting after lines that look like block openers or early body.
-        candidates = [
-            i
-            for i, ln in enumerate(lines)
-            if ln.strip().endswith("{") or (ln.strip() and not ln.strip().startswith("//"))
-        ]
-        if not candidates:
-            candidates = list(range(len(lines)))
-        snippets_cpp_java = [
-            "    /* wm_noop */",
-            "    if (false) { }",
-            "    { int __wm_dead = 0; (void)__wm_dead; }",
-        ]
-        snippets_js = [
-            "  /* wm_noop */",
-            "  if (false) { }",
-            "  { let __wm_dead = 0; }",
-        ]
-        pool = snippets_js if lang in ("js", "javascript") else snippets_cpp_java
-        out = list(lines)
+        pool = self._BRACE_SNIPPETS[lex]
+        inserts: dict = {}
         for _ in range(self.n_inserts):
-            i = self.rng.choice(candidates)
-            # Insert after chosen line; shift subsequent candidate indices lightly.
-            snip = self.rng.choice(pool)
-            # Match indentation of next real line when possible.
-            indent = re.match(r"^(\s*)", out[min(i + 1, len(out) - 1)]).group(1)
-            snip = indent + snip.lstrip()
-            out.insert(i + 1, snip)
-            candidates = [c + 1 if c > i else c for c in candidates]
-        return "\n".join(out)
+            inserts.setdefault(self.rng.choice(spots), []).append(self.rng.choice(pool))
+        out: List[Tuple[str, str]] = []
+        for i, tok in enumerate(toks):
+            out.append(tok)
+            for snip in inserts.get(i, []):
+                indent = toks[i + 1][1] if i + 1 < len(toks) and toks[i + 1][0] == "ws" else ""
+                out.extend([("ws", indent), ("lit", snip), ("nl", "\n")])
+        return _join(out)
+
+    def _statement_boundaries(self, toks) -> List[int]:
+        """Newline indices that sit between two statements of a statement block.
+
+        The completion starts inside the function body. Inserting only between
+        two statements keeps the snippet out of initializers, object literals,
+        class bodies and ``for`` headers, never puts it after the function's
+        closing brace, and never splits ``} else``/``} while``. Because the next
+        statement was reachable in the original, the snippet is reachable too,
+        which Java requires.
+        """
+        stack = ["block"]  # brace kinds; the function body is a statement block
+        parens = 0
+        prev_sig: Optional[Tuple[str, str]] = None
+        line_last: Optional[Tuple[str, str]] = None
+        line_has_new = False
+        spots: List[int] = []
+        pending: Optional[int] = None  # newline index awaiting the next line's first token
+
+        for i, (kind, value) in enumerate(toks):
+            if kind in ("ws", "comment"):
+                continue
+            if kind == "nl":
+                ok = (
+                    line_last is not None
+                    and parens == 0
+                    and stack
+                    and stack[-1] == "block"
+                    and line_last[0] == "punct"
+                    and line_last[1] in (";", "{", "}")
+                )
+                if line_last is not None:
+                    pending = i if ok else None
+                line_last = None
+                line_has_new = False
+                continue
+            if pending is not None:
+                starts_statement = (kind == "word" and value not in self._CONTINUATION_WORDS) or kind == "lit"
+                if starts_statement and stack and stack[-1] == "block":
+                    spots.append(pending)
+                pending = None
+            if kind == "word" and value == "new":
+                line_has_new = True
+            if kind == "punct" and value in "([":
+                parens += 1
+            elif kind == "punct" and value in ")]":
+                parens = max(0, parens - 1)
+            elif kind == "punct" and value == "{":
+                is_block = prev_sig is None or (
+                    (prev_sig == ("punct", ")") and not line_has_new)
+                    or (prev_sig[0] == "word" and prev_sig[1] in self._BLOCK_OPENER_WORDS)
+                    or prev_sig in (("op", "=>"), ("op", "->"), ("punct", ";"), ("punct", "{"), ("punct", "}"))
+                )
+                stack.append("block" if is_block and parens == 0 else "data")
+            elif kind == "punct" and value == "}":
+                if stack:
+                    stack.pop()
+                if not stack:
+                    break  # closed the function body; nothing after it is ours
+            prev_sig = (kind, value)
+            line_last = (kind, value)
+        return spots
 
 
 class LLMCodeRefactorEditor(TextEditor):

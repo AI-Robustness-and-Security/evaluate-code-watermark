@@ -416,6 +416,78 @@ python -m experiments.run_detectability \
   --reuse_generations --rule target_fpr --target_fpr 0.1
 ```
 
+### Robustness attacks (RQ2)
+
+`--attack` edits each cached completion in memory, both watermarked and
+unwatermarked, and then detects on the edited text. Generation caches are
+never rewritten. Results go to `outputs/detectability/robustness/` with the
+attack name in the filename. `run_detectability` and `run_detectability_ckpt`
+accept the same flags. The code editors live in
+`evaluation/tools/code_attack_editors.py`.
+
+| `--attack` | What it does | Strength flag (default) |
+|---|---|---|
+| `none` | Clean detection | |
+| `whitespace` | Adds or removes blank lines and adds spaces around whole operators and after commas and semicolons | `--whitespace_intensity` (0.5, range 0–1) |
+| `identifier_rename` | Renames local variables. Python uses the AST; C++/Java/JS rename simple declarations. Parameters, builtins and keywords are kept | `--rename_frac` (0.8) |
+| `dead_code` | Inserts no-op statements: `pass`, unused locals and `if False:` in Python; `/* wm_noop */`, `if (false) { }` and a scoped unused local in C++/Java/JS | `--dead_code_inserts` (2) |
+| `word_deletion` | MarkLLM word deletion (text baseline, not code-aware) | `--deletion_ratio` (0.1) |
+| `llm_refactor` | OpenAI rewrite of the completion (needs `OPENAI_API_KEY`) | `--llm_model` (`gpt-3.5-turbo`) |
+
+`--attack_seed` (default `--seed`) fixes the edits, so runs at different
+`--target_fpr` values score the same attacked text.
+
+What the code attacks preserve:
+
+- `whitespace` keeps the token sequence. String, char, template and regex
+  literals, comments, preprocessor lines, indentation and line continuations
+  are left alone, and multi-character operators (`**`, `++`, `->`, `>>=`,
+  `===`, `::`, ...) are never split.
+- `dead_code` in C++/Java/JS inserts only between two statements of a
+  statement block. It never inserts after the function's closing brace,
+  inside initializers or object literals, before `else`/`catch`/`case`, or in
+  a `for` header, so every insert is reachable (Java rejects unreachable
+  statements). Completions with no such spot are left unchanged.
+- On real HumanEvalPack completions, every program that compiled before the
+  attack still compiles after `whitespace` or `dead_code` (`g++`, `javac`,
+  `node --check`). On Python, `whitespace` leaves the AST unchanged.
+- In Python, `identifier_rename` and `dead_code` rebuild the code with
+  `ast.unparse`, so they also normalize formatting and drop comments.
+
+Single run:
+
+```bash
+python -m experiments.run_detectability \
+  --algorithm KGW --dataset humanevalpack --language js \
+  --model Qwen/Qwen2.5-Coder-7B --n_samples 20 --max_samples 164 \
+  --generations_path outputs/generations/KGW_humanevalpack-js_Qwen2.5-Coder-7B_n20_T1.json \
+  --temperature 1.0 --reuse_generations --detect_sample_index 0 \
+  --rule target_fpr --target_fpr 0.01 \
+  --attack whitespace --whitespace_intensity 0.5
+```
+
+Batch over a folder of caches. Extra arguments are appended after the
+script's own `--attack none`, and argparse keeps the last value:
+
+```bash
+for attack in whitespace identifier_rename dead_code; do
+  for fpr in 0.01 0.05; do
+    GENERATIONS_DIR=outputs/attack_T1 \
+    ALGORITHMS="KGW SynthID Unbiased EXPEdit" \
+    SKIP_EXISTING=0 \
+    LOG_DIR=outputs/logs/attack_${attack} \
+      bash scripts/run_detectability_from_generations.sh --attack "$attack" --target_fpr "$fpr"
+  done
+done
+```
+
+- Keep `SKIP_EXISTING=0`. The skip check looks for the clean (`--attack none`)
+  file, so with `SKIP_EXISTING=1` every attack job is skipped.
+- The strength flags are not in the output filename. To compare strengths,
+  give each one its own `--output_dir`.
+- Use a separate `LOG_DIR` per attack. Logs are named per cache, so otherwise
+  attack runs append to the clean detection logs.
+
 ### Running EXPEdit, ITSEdit, and PF
 
 Same RQ runners as other algorithms; build Cython for the edit methods first (see Install).

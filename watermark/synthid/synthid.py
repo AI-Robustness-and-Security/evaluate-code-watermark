@@ -21,7 +21,7 @@ import torch
 import numpy as np
 from math import sqrt
 from functools import partial
-from ..base import BaseWatermark, BaseConfig, unscored_detection
+from ..base import BaseWatermark, BaseConfig, KeyedProcessorMixin, unscored_detection
 from .detector import get_detector
 from utils.utils import load_config_file
 from utils.transformers_config import TransformersConfig
@@ -46,6 +46,10 @@ class SynthIDConfig(BaseConfig):
         self.num_leaves = self.config_dict['num_leaves']
         # Continuous U[0,1] g-values (GoF paper) vs discrete Bernoulli(0.5) (MarkLLM default).
         self.g_distribution = self.config_dict.get('g_distribution', 'bernoulli')
+        # One key offset per sampled sequence. With a single shared key, every
+        # sample of a prompt is reweighted by the same g-values, so repeated
+        # samples collapse onto the same tokens.
+        self.per_sample_keys = bool(self.config_dict.get('per_sample_keys', False))
 
         # Validate detect mode
         if self.watermark_mode not in ['distortionary', 'non-distortionary']:
@@ -291,13 +295,14 @@ class SynthIDState:
     self.num_calls = 0
 
 
-class SynthIDLogitsProcessor(LogitsProcessor):
+class SynthIDLogitsProcessor(KeyedProcessorMixin, LogitsProcessor):
     """LogitsProcessor for SynthID algorithm, process logits to add watermark."""
 
     def __init__(self, config: SynthIDConfig, utils: SynthIDUtils, *args, **kwargs) -> None:
         self.config = config
         self.utils = utils
         self.state = None
+        self.key_offsets = None
         
         # Initialize parameters from config
         self.ngram_len = config.ngram_len
@@ -330,6 +335,15 @@ class SynthIDLogitsProcessor(LogitsProcessor):
         batch's context (and mismatch its width when the batch size changes).
         """
         self.state = None
+        if self.config.per_sample_keys:
+            super().preprocess(batch_size)
+        else:
+            self.key_offsets = None
+
+    def _batch_keys(self, batch_size: int) -> torch.LongTensor:
+        """Watermarking keys per row, shape (batch_size, 1, depth, 1)."""
+        offsets = self.offsets_for(batch_size).to(device=self.keys.device)
+        return (self.keys[None, :] + offsets[:, None])[:, None, :, None]
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         """Process logits to add watermark."""
@@ -448,7 +462,7 @@ class SynthIDLogitsProcessor(LogitsProcessor):
         )
         
         # Add watermarking keys
-        keys = self.keys[None, None, :, None]
+        keys = self._batch_keys(batch_size)
         hash_result = torch.vmap(self.utils.accumulate_hash, in_dims=(None, 2), out_dims=2)(
             hash_result, keys
         )
@@ -517,9 +531,9 @@ class SynthIDLogitsProcessor(LogitsProcessor):
         )(hash_result, ngrams)
         # hash_result shape [batch_size, num_ngrams]
 
-        keys = self.keys[None, None, :, None]
+        keys = self._batch_keys(batch_size)
         # hash_result shape [batch_size, num_ngrams]
-        # keys shape [1, 1, depth, 1]
+        # keys shape [batch_size, 1, depth, 1]
         hash_result = torch.vmap(
             self.utils.accumulate_hash, in_dims=(None, 2), out_dims=2
         )(hash_result, keys)

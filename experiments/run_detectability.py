@@ -272,7 +272,9 @@ def build_attack_editors(
         return editors
     if attack == "whitespace":
         editors.append(
-            CodeWhitespaceEditor(seed=attack_seed, intensity=whitespace_intensity)
+            CodeWhitespaceEditor(
+                seed=attack_seed, intensity=whitespace_intensity, language=language
+            )
         )
         return editors
     if attack == "identifier_rename":
