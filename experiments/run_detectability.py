@@ -51,6 +51,7 @@ from evaluation.tools.success_rate_calculator import (
     FundamentalSuccessRateCalculator,
 )
 from evaluation.tools.text_editor import TextEditor, WordDeletion
+from evaluation.tools.human_reference import human_reference
 from evaluation.tools.code_attack_editors import (
     CodeWhitespaceEditor,
     DeadCodeEditor,
@@ -85,6 +86,7 @@ ATTACK_CHOICES = [
 ]
 DETECTOR_CHOICES = ["native", "gof"]
 THRESHOLD_MODE_CHOICES = ["dynamic", "fixed"]
+NEGATIVES_CHOICES = ["unwatermarked", "human"]
 METRIC_LABELS = ["TPR", "F1", "FPR", "ACC"]
 
 # Algorithms whose native detect_watermark returns a p-value, i.e. LOWER scores indicate a
@@ -215,9 +217,10 @@ def detectability_json_filename(args: argparse.Namespace, metrics: dict) -> str:
         language=getattr(args, "language", None),
         library=getattr(args, "library", None),
     )
+    neg_tag = "_vshuman" if getattr(args, "negatives", "unwatermarked") == "human" else ""
     return (
         f"{args.algorithm}_{slug}_{model_slug(args.model)}"
-        f"_{args.attack}_{det_tag}_{rule_tag}{sample_suffix}{suffix}.json"
+        f"_{args.attack}_{det_tag}{neg_tag}_{rule_tag}{sample_suffix}{suffix}.json"
     )
 
 
@@ -442,6 +445,30 @@ def run_detectability(args: argparse.Namespace) -> dict:
         whitespace_intensity=getattr(args, "whitespace_intensity", 0.5),
         llm_model=getattr(args, "llm_model", "gpt-3.5-turbo"),
     )
+    negatives = getattr(args, "negatives", "unwatermarked")
+    if negatives == "human" and args.detect_sample_index is None:
+        raise SystemExit(
+            "--negatives human pairs one reference solution per task; "
+            "pass --detect_sample_index (e.g. 0)."
+        )
+    # Separate editors for the human texts, so the watermarked side sees the
+    # same attack RNG stream as the unwatermarked-negative runs.
+    human_editors = (
+        build_attack_editors(
+            args.attack,
+            args.deletion_ratio,
+            language=args.language,
+            attack_seed=(
+                args.attack_seed if getattr(args, "attack_seed", None) is not None else args.seed
+            ),
+            rename_frac=getattr(args, "rename_frac", 0.8),
+            dead_code_inserts=getattr(args, "dead_code_inserts", 2),
+            whitespace_intensity=getattr(args, "whitespace_intensity", 0.5),
+            llm_model=getattr(args, "llm_model", "gpt-3.5-turbo"),
+        )
+        if negatives == "human"
+        else []
+    )
 
     wm_scores: List[float] = []
     unwm_scores: List[float] = []
@@ -449,20 +476,34 @@ def run_detectability(args: argparse.Namespace) -> dict:
     n_skipped = 0
     n_skipped_watermarked = 0
     n_skipped_unwatermarked = 0
+    n_missing_human = 0
     for task in tqdm(cache["tasks"], desc="Detecting", leave=True):
         prompt = task["prompt"]
         wm_texts = _select_texts(task["watermarked"], args.detect_sample_index)
         unwm_texts = _select_texts(task["unwatermarked"], args.detect_sample_index)
         offsets = _select_texts(_task_key_offsets(task), args.detect_sample_index)
+        human_text = human_reference(task, args.language) if negatives == "human" else None
         # Pair by sample index so a short WM/unWM skip does not desync lists.
         for wm_text, unwm_text, key_offset in zip(wm_texts, unwm_texts, offsets):
             n_considered += 1
             # Re-key to the sample's generation key; no-op when none was recorded.
             watermark.set_key_offset(key_offset)
             wm_scored = _score_texts(detect_watermark, [wm_text], attack_editors, prompt)
-            unwm_scored = _score_texts(
-                detect_watermark, [unwm_text], attack_editors, prompt
-            )
+            if negatives == "human":
+                # Advance the attack RNG exactly as the unwatermarked runs do.
+                for editor in attack_editors:
+                    editor.edit(unwm_text, prompt)
+                if human_text is None:
+                    n_missing_human += 1
+                unwm_scored = (
+                    _score_texts(detect_watermark, [human_text], human_editors, prompt)
+                    if human_text is not None
+                    else []
+                )
+            else:
+                unwm_scored = _score_texts(
+                    detect_watermark, [unwm_text], attack_editors, prompt
+                )
             if not wm_scored:
                 n_skipped_watermarked += 1
             if not unwm_scored:
@@ -526,6 +567,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
         "n_skipped": n_skipped,
         "n_skipped_watermarked": n_skipped_watermarked,
         "n_skipped_unwatermarked": n_skipped_unwatermarked,
+        "negatives": negatives,
         "metrics": metrics,
         "notes": (
             "Scores from shared generation cache (TruncateTask + dataset stop "
@@ -535,6 +577,15 @@ def run_detectability(args: argparse.Namespace) -> dict:
         "wm_scores": wm_scores,
         "unwm_scores": unwm_scores,
     }
+    if negatives == "human":
+        # Same keys as the unwatermarked runs so downstream readers keep working;
+        # here "unwm" is the human-written reference solution.
+        payload["n_missing_human"] = n_missing_human
+        payload["notes"] += (
+            " Negatives are the dataset's human-written reference solutions "
+            "(one per task, scored without the prompt, as in code-watermark); "
+            "unwm_* fields hold the human scores."
+        )
 
     out_dir = ensure_output_dir(f"{args.output_dir}/detectability/{mode}")
     out_path = out_dir / detectability_json_filename(args, metrics)
@@ -633,6 +684,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "If set, only score this sample index per task (use 0 to match "
             "one-gen-per-prompt MarkLLM pipeline). Default: score all n_samples."
+        ),
+    )
+    parser.add_argument(
+        "--negatives",
+        type=str,
+        default="unwatermarked",
+        choices=NEGATIVES_CHOICES,
+        help=(
+            "Negative class: unwatermarked completions from the cache (default) or the "
+            "dataset's human-written reference solutions (one per task; needs "
+            "--detect_sample_index). Human runs add _vshuman to the output name."
         ),
     )
     add_threshold_args(parser)
