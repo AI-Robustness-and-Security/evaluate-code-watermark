@@ -323,8 +323,8 @@ class TestSynthIDPerSampleKeys(unittest.TestCase):
     """SynthID reweights rather than emitting a one-hot, so a shared key does not
     make samples identical, but it gives every sample of a prompt the same g-values."""
 
-    def test_shared_key_is_the_default(self):
-        processor = _synthid_processor()
+    def test_shared_key_when_per_sample_keys_is_off(self):
+        processor = _synthid_processor(per_sample_keys=False)
         processor.preprocess(20)
         self.assertIsNone(processor.key_offsets)
 
@@ -338,7 +338,7 @@ class TestSynthIDPerSampleKeys(unittest.TestCase):
     def test_rows_get_different_reweighting(self):
         input_ids, scores = _identical_rows(8, _diverse_logits())
 
-        shared = _synthid_processor()
+        shared = _synthid_processor(per_sample_keys=False)
         shared.preprocess(8)
         out = shared(input_ids, scores.clone())
         self.assertTrue(all(torch.allclose(out[0], row) for row in out))
@@ -351,7 +351,7 @@ class TestSynthIDPerSampleKeys(unittest.TestCase):
 
     def test_offset_zero_reproduces_the_shared_key(self):
         ids = torch.arange(12, dtype=torch.long).unsqueeze(0)
-        shared = _synthid_processor()
+        shared = _synthid_processor(per_sample_keys=False)
         keyed = _synthid_processor(per_sample_keys=True)
         keyed.set_key_offsets([0])
         self.assertTrue(torch.equal(shared.compute_g_values(ids), keyed.compute_g_values(ids)))

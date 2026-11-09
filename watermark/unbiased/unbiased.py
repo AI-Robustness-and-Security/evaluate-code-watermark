@@ -411,6 +411,19 @@ class UnbiasedLogitsProcessor(KeyedProcessorMixin, LogitsProcessor):
         self.utils.state_indicator = 0
         self.utils.clear_history(batch_size)
 
+    def reference_scores(self, input_ids: torch.LongTensor, scores: torch.FloatTensor):
+        """The distribution the delta pick in ``__call__`` follows on average over keys.
+
+        None when the output is not a point mass (gamma reweight, or a prefix too
+        short to watermark): HF's own warpers then define the distribution.
+        """
+        if not self.warpers or input_ids.shape[-1] < self.config.prefix_length:
+            return None
+        scores = mask_undecodable_token_ids(scores, self.config.generation_tokenizer)
+        for warper in self.warpers:
+            scores = warper(input_ids, scores)
+        return scores
+
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         """Process logits to add watermark."""
         if input_ids.shape[-1] < self.config.prefix_length:

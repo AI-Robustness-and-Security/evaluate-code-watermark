@@ -128,6 +128,13 @@ class EXPEditLogitsProcessor(KeyedProcessorMixin, LogitsProcessor):
         self.key_offsets = None
         self.counter = 0
 
+    def reference_scores(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        """The distribution the one-hot pick in ``__call__`` follows on average over keys."""
+        scores = mask_undecodable_token_ids(scores, self.config.generation_tokenizer)
+        for warper in self.warpers:
+            scores = warper(input_ids, scores)
+        return scores
+
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         batch_size = input_ids.shape[0]
         shifts = self.offsets_for(batch_size)
