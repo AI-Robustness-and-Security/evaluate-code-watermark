@@ -472,6 +472,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
 
     wm_scores: List[float] = []
     unwm_scores: List[float] = []
+    pair_task_ids: List = []  # task of each (wm_scores[i], unwm_scores[i]) pair
     n_considered = 0
     n_skipped = 0
     n_skipped_watermarked = 0
@@ -513,6 +514,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
                 continue
             wm_scores.append(wm_scored[0])
             unwm_scores.append(unwm_scored[0])
+            pair_task_ids.append(task.get("task_id"))
     print(
         f"Skipped {n_skipped}/{n_considered} sample pair(s) "
         f"(wm={n_skipped_watermarked}, unwm={n_skipped_unwatermarked}; "
@@ -576,6 +578,7 @@ def run_detectability(args: argparse.Namespace) -> dict:
         ),
         "wm_scores": wm_scores,
         "unwm_scores": unwm_scores,
+        "pair_task_ids": pair_task_ids,
     }
     if negatives == "human":
         # Same keys as the unwatermarked runs so downstream readers keep working;

@@ -13,21 +13,25 @@
 #
 # hc and kuiper have no closed-form null, so they are calibrated against a
 # simulated Uniform null of the same length. Beyond the null's 99th percentile
-# the tail is extrapolated exponentially (peaks over threshold), which keeps
-# strong signals from tying at the simulation floor.
+# the tail is extrapolated (peaks over threshold), which keeps strong signals
+# from tying at the simulation floor. The default fits a generalized Pareto
+# distribution to the exceedances; "exp" is the earlier exponential fit, whose
+# tail is too light for hc (p-values far too small below about 1e-3).
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, Optional, Sequence
+from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.stats import chi2
+from scipy.stats import chi2, genpareto
 
 from detection.gof.detect_utils import PhiDivergenceTest
 
 GOF_TESTS = ("fisher", "hc", "kuiper")
+TAIL_METHODS = ("gpd", "exp")
 _TAIL_QUANTILE = 0.99
+_LOG10_FLOOR = -300.0
 
 
 def _as_rows(pivots: np.ndarray) -> np.ndarray:
@@ -58,14 +62,51 @@ def kuiper_statistic(pivots: np.ndarray) -> np.ndarray:
 _STATISTICS = {"hc": hc_statistic, "kuiper": kuiper_statistic}
 
 
-class SimulatedNull:
-    """Sorted null statistics per (test, length), simulated once and cached on disk."""
+def fit_tail(sorted_null: np.ndarray, method: str = "gpd") -> Tuple[float, tuple]:
+    """Threshold q (the null's 99th percentile) and tail parameters for exceedances over q."""
+    if method not in TAIL_METHODS:
+        raise ValueError(f"Unknown tail method {method!r}; choose from {TAIL_METHODS}.")
+    q = float(np.quantile(sorted_null, _TAIL_QUANTILE))
+    excess = sorted_null[sorted_null > q] - q
+    if excess.size < 10 or float(excess.mean()) <= 0:
+        return q, ("none",)
+    if method == "exp":
+        return q, ("exp", float(excess.mean()))
+    shape, _, scale = genpareto.fit(excess, floc=0.0)
+    return q, ("gpd", float(shape), float(scale))
 
-    def __init__(self, n_null: int = 20000, seed: int = 0, cache_dir: Optional[str] = None) -> None:
+
+def _tail_log10_sf(excess: np.ndarray, params: tuple) -> np.ndarray:
+    """log10 P(exceedance > x | exceedance) under the fitted tail."""
+    if params[0] == "exp":
+        return -excess / params[1] / np.log(10.0)
+    _, shape, scale = params
+    return np.maximum(genpareto.logsf(excess, shape, loc=0.0, scale=scale) / np.log(10.0), _LOG10_FLOOR)
+
+
+class SimulatedNull:
+    """Sorted null statistics per (test, length), simulated once and cached on disk.
+
+    ``tail`` picks how p-values beyond the null's 99th percentile are extrapolated
+    (see ``fit_tail``); the fit is computed once per (test, length).
+    """
+
+    def __init__(self, n_null: int = 20000, seed: int = 0, cache_dir: Optional[str] = None,
+                 tail: str = "gpd") -> None:
+        if tail not in TAIL_METHODS:
+            raise ValueError(f"Unknown tail method {tail!r}; choose from {TAIL_METHODS}.")
         self.n_null = int(n_null)
         self.seed = int(seed)
         self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.tail = tail
         self._memo: Dict[tuple, np.ndarray] = {}
+        self._tail_memo: Dict[tuple, Tuple[float, tuple]] = {}
+
+    def tail_fit(self, test: str, m: int) -> Tuple[float, tuple]:
+        key = (test, int(m))
+        if key not in self._tail_memo:
+            self._tail_memo[key] = fit_tail(self.sorted_null(test, m), self.tail)
+        return self._tail_memo[key]
 
     def sorted_null(self, test: str, m: int) -> np.ndarray:
         key = (test, int(m))
@@ -91,19 +132,20 @@ class SimulatedNull:
         return stats
 
 
-def empirical_log10_pvalue(stats: np.ndarray, sorted_null: np.ndarray) -> np.ndarray:
-    """log10 P(null >= stat) with an exponential tail past the 99th percentile."""
+def empirical_log10_pvalue(stats: np.ndarray, sorted_null: np.ndarray, tail: str = "gpd",
+                           fit: Optional[Tuple[float, tuple]] = None) -> np.ndarray:
+    """log10 P(null >= stat): empirical up to the null's 99th percentile, fitted tail beyond.
+
+    ``fit`` is a precomputed ``fit_tail(sorted_null, tail)``.
+    """
     stats = np.atleast_1d(np.asarray(stats, dtype=np.float64))
     n = sorted_null.shape[0]
     exceed = n - np.searchsorted(sorted_null, stats, side="left")
-    p = (exceed + 1.0) / (n + 1.0)
-    q = float(np.quantile(sorted_null, _TAIL_QUANTILE))
-    excess = sorted_null[sorted_null > q] - q
-    scale = float(excess.mean()) if excess.size else 0.0
-    log10p = np.log10(p)
-    if scale > 0:
-        tail = stats > q
-        log10p[tail] = np.log10(1.0 - _TAIL_QUANTILE) - (stats[tail] - q) / scale / np.log(10.0)
+    log10p = np.log10((exceed + 1.0) / (n + 1.0))
+    q, params = fit if fit is not None else fit_tail(sorted_null, tail)
+    if params[0] != "none":
+        beyond = stats > q
+        log10p[beyond] = np.log10(1.0 - _TAIL_QUANTILE) + _tail_log10_sf(stats[beyond] - q, params)
     return log10p
 
 
@@ -116,7 +158,8 @@ def gof_log10_pvalues(pivots: np.ndarray, test: str, null: SimulatedNull) -> np.
         return fisher_log10_pvalue(y)
     if test not in _STATISTICS:
         raise ValueError(f"Unknown GoF test {test!r}; choose from {GOF_TESTS}.")
-    return empirical_log10_pvalue(_STATISTICS[test](y), null.sorted_null(test, y.shape[-1]))
+    m = y.shape[-1]
+    return empirical_log10_pvalue(_STATISTICS[test](y), null.sorted_null(test, m), fit=null.tail_fit(test, m))
 
 
 def text_score(
@@ -131,6 +174,8 @@ def text_score(
     y = np.asarray(pivots)
     if y.size == 0 or y.shape[-1] == 0:
         return {t: None for t in tests}
+    if algorithm != "EXPEdit" and y.ndim > 1 and y.shape[0] != 1:
+        raise ValueError(f"{algorithm} pivots must be one row, got shape {y.shape}")
     out: Dict[str, Optional[float]] = {}
     for test in tests:
         values = gof_log10_pvalues(y, test, null)

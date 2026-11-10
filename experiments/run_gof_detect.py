@@ -30,7 +30,7 @@ import torch
 from tqdm import tqdm
 
 from detection.gof.pivots import GOF_PIVOT_ALGORITHMS, extract_pivots
-from detection.gof.scoring import GOF_TESTS, SimulatedNull, text_score
+from detection.gof.scoring import GOF_TESTS, TAIL_METHODS, SimulatedNull, text_score
 from evaluation.tools.human_reference import human_reference
 from evaluation.tools.success_rate_calculator import DynamicThresholdSuccessRateCalculator
 from experiments.common import (
@@ -115,7 +115,7 @@ def run(args: argparse.Namespace) -> dict:
     # Human texts get their own editors so the watermarked side keeps the same
     # attack RNG stream as the unwatermarked-negative runs.
     human_editors = make_editors() if args.negatives == "human" else None
-    null = SimulatedNull(n_null=args.n_null, seed=args.seed, cache_dir=args.null_cache_dir)
+    null = SimulatedNull(n_null=args.n_null, seed=args.seed, cache_dir=args.null_cache_dir, tail=args.tail)
     pivot_rng = np.random.default_rng(args.seed)
     human_rng = np.random.default_rng([args.seed, 1])
     tasks = cache["tasks"][: args.max_tasks] if args.max_tasks else cache["tasks"]
@@ -192,6 +192,7 @@ def run(args: argparse.Namespace) -> dict:
         "detect_sample_index": args.detect_sample_index,
         "n_tasks": len(records),
         "n_null": args.n_null,
+        "tail": args.tail,
         "score": "log10 p-value (lower = watermarked)",
         "tests": results,
         "seconds": round(time.time() - started, 1),
@@ -227,7 +228,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "solutions; human runs add _vshuman to the output name.")
     p.add_argument("--detect_sample_index", type=int, default=0)
     p.add_argument("--target_fprs", type=float, nargs="+", default=[0.01, 0.05])
-    p.add_argument("--n_null", type=int, default=20000, help="Null simulations per length for hc / kuiper.")
+    p.add_argument("--n_null", type=int, default=100000, help="Null simulations per length for hc / kuiper.")
+    p.add_argument("--tail", default="gpd", choices=TAIL_METHODS,
+                   help="Tail beyond the null's 99th percentile: generalized Pareto (default) or the "
+                        "earlier exponential fit, which is too light for hc.")
     p.add_argument("--null_cache_dir", default="outputs/gof/null_cache")
     p.add_argument("--max_tasks", type=int, default=None, help="Score only the first N tasks (smoke tests).")
     p.add_argument("--output_dir", default="outputs/gof")
