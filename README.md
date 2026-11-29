@@ -8,8 +8,8 @@ Dataset field packing is checked against [code-watermark](https://github.com/Tim
 
 | Algorithm name | Load key | Package / config |
 |---|---|---|
-| SynthID-Text | `SynthID` | `watermark/synthid/`, `config/SynthID.json` |
-| Unbiased (δ) | `Unbiased` | `watermark/unbiased/`, `config/Unbiased.json` (`"type": "delta"`) |
+| SynthID-Text | `SynthID` | `watermark/synthid/`, `config/SynthID.json` (bernoulli, `top_k=40`; generate with `--top_p 1.0`) |
+| Unbiased (δ) | `Unbiased` | `watermark/unbiased/`, `config/Unbiased.json` (`"type": "delta"`, `ignore_history=0`) |
 | EXP-Edit | `EXPEdit` | `watermark/exp_edit/`, `config/EXPEdit.json` |
 | ITS-Edit | `ITSEdit` | `watermark/its_edit/`, `config/ITSEdit.json` |
 | Permute-and-Flip | `PF` | `watermark/pf/`, `config/PF.json` |
@@ -130,25 +130,56 @@ failed and reporting Pass@k = 0.
 
 Java and JS still use upstream OctoPack.
 
-## SynthID: continuous vs discrete g-values
+## Paper defaults (reproduction)
 
-Default [`config/SynthID.json`](config/SynthID.json) uses **continuous** SynthID (`"g_distribution": "uniform"`): U[0,1] g-values per tournament layer, matching the GoF paper. This path is memory-heavy on large vocabs; the implementation chunks the lower-g probability sum, and model loading defaults to **`--dtype bfloat16`** on GPU so a 7B model fits with continuous SynthID on ~32GB cards.
+These are the settings used for the main tables and figures. Model loading
+defaults to **`--dtype bfloat16`** on GPU.
 
-**Fallback to original MarkLLM SynthID:** change the config (or pass a copy via `--config_path`) to `"g_distribution": "bernoulli"` and use `--detector native`. GoF (`--detector gof`) requires continuous/`uniform`.
+| Knob | Default |
+|---|---|
+| Models | `bigcode/starcoder2-7b`, `infly/OpenCoder-1.5B-Instruct`, `Qwen/Qwen2.5-Coder-7B` |
+| Datasets | HumanEval, MBPP, DS-1000 (`numpy`), HumanEvalPack (`cpp`/`java`/`js`) |
+| Samples | `--n_samples 20`, `--max_new_tokens 200`, `--seed 42` |
+| Temperature grid | `0.2`, `0.6`, `1.0` (non-default T gets `_T0.6` / `_T1` cache suffixes) |
+| Nucleus (non-SynthID) | `--top_p 0.95` |
+| Prompt mode | `--prompt_mode completion` |
+| Detect | `--detect_sample_index 0`, `--rule target_fpr`, `--target_fpr 0.01` (and `0.05`), `--negatives human` for paper vs-human tables |
+| Pass@k | `--pass_k 1 10` with `HF_ALLOW_CODE_EVAL=1` |
 
-`SynthID.get_pivotal(text)` returns mean-over-depth pivots for GoF. Native `mean` / `weighted_mean` detectors still work; thresholds may need retuning for continuous g-values.
+**SynthID (paper):** [`config/SynthID.json`](config/SynthID.json) is discrete MarkLLM
+SynthID (`"g_distribution": "bernoulli"`), tournament restricted to
+`"top_k": 40`, with `"per_sample_keys": true`. Generate **without nucleus**:
 
 ```bash
-# Continuous SynthID + GoF (default config; GPU uses bfloat16 by default)
-python -m experiments.run_detectability \
-  --algorithm SynthID --dataset humaneval --attack none \
-  --n_samples 2 --max_samples 5 \
-  --detector gof --dtype bfloat16
+python -m experiments.run_generate \
+  --algorithm SynthID --dataset humaneval --model bigcode/starcoder2-7b \
+  --from_huggingface --n_samples 20 --max_samples 164 \
+  --temperature 1.0 --top_p 1.0 --dtype bfloat16
+```
 
-# Please use this for now: Original discrete MarkLLM SynthID: set g_distribution to bernoulli in config
-python -m experiments.run_detectability \
-  --algorithm SynthID --dataset humaneval --attack none \
-  --detector native --detect_sample_index 0
+Native detection uses the mean g-value detector. Continuous/`uniform` g-values
+remain available for GoF experiments but are **not** the paper default.
+
+**Unbiased (paper):** [`config/Unbiased.json`](config/Unbiased.json) uses delta
+reweighting with **`ignore_history_generation=0`** and
+**`ignore_history_detection=0`** (skip reweighting / LLR on repeated contexts).
+No extra `--config_path` is required.
+
+**EXP-Edit:** `pseudo_length=100`, native detection with `n_runs=50` (see
+`config/EXPEdit.json`).
+
+**SpS (RQ4):** StarCoder2-7B target + StarCoder2-3B draft, `γ=4`, `T=1.0`,
+`n_samples=5`, HumanEval + HumanEvalPack C++. MWS = `--draft_watermark`;
+MSE = `--mse` (distortion-free methods only).
+
+```bash
+# Maintain watermark strength (MWS)
+DRAFT_WATERMARK=1 ALGORITHMS="KGW SynthID Unbiased EXPEdit" \
+  bash scripts/run_speculative.sh
+
+# Maintain sampling efficiency (MSE; no KGW)
+MSE=1 ALGORITHMS="SynthID Unbiased EXPEdit" \
+  bash scripts/run_speculative.sh
 ```
 
 ## Pass@k and shared generations (RQ1 / RQ2)
@@ -620,11 +651,81 @@ SKIP_EXISTING=1 bash scripts/run_quality_from_generations.sh
 in place (see Pass@k section above). Invoked as
 `python -m scripts.postprocess_generations_cache`.
 
-### Paper tables
+### GoF detection and analysis
 
-`tables/detectability_clean.tex` — LaTeX detectability tables (AUROC / TPR@1%FPR)
-from `outputs/detectability/clean/`, grouped by Distortionary (KGW, SWEET) vs
-Non-Distortionary (SynthID, PF, Unbiased) categories.
+Batch GoF (pivot sum / Tr-GoF / Kuiper) on existing generation caches:
+
+```bash
+# Example: Unbiased vs human negatives (uses config/Unbiased.json)
+python -m experiments.run_gof_detect \
+  --algorithm Unbiased --generations_path outputs/generations/Unbiased_humaneval_starcoder2-7b_n20_T1.json \
+  --attack none --tests fisher hc kuiper \
+  --unbiased_context completion --negatives human \
+  --null_cache_dir outputs/gof/null_cache --output_dir outputs/gof
+
+python scripts/summarize_gof.py --gof_dir outputs/gof --out outputs/gof/summary
+```
+
+Information-ceiling analysis (entropy budgets + AUROC by entropy bin):
+
+```bash
+python scripts/compute_sample_entropy.py \
+  --generations_paths outputs/generations/Unbiased_*_n20_T1.json \
+  --output_dir outputs/entropy --skip_existing
+
+python scripts/analyze_gof_power.py --negatives human \
+  --gof_dir outputs/gof --detect_dir outputs/detectability/clean \
+  --entropy_dir outputs/entropy --out_dir outputs/gof/analysis
+```
+
+### Paper figures and tables
+
+Rendered PDFs under `notebooks/figures/` and LaTeX under `tables/` / `figures/`
+are **gitignored** (keep them next to the paper, not in this repo). Regenerate
+from `outputs/` with [`notebooks/paper_main_results.py`](notebooks/paper_main_results.py):
+
+```bash
+# Grouped quality–detectability bars (vs human)
+python3 - <<'PY'
+import sys; sys.path.insert(0, "notebooks")
+from paper_main_results import FIG_DIR, _model_panels, load_frames, plot_grouped_bars
+_, _, joined = load_frames(negatives="human")
+for panels, name in [
+    (_model_panels("humaneval"), "bar_humaneval_vshuman.pdf"),
+    (_model_panels("mbpp"), "bar_mbpp_vshuman.pdf"),
+    (_model_panels("ds1000", library="numpy"), "bar_ds1000_vshuman.pdf"),
+    (_model_panels("humanevalpack", language="cpp"), "bar_hep_cpp_vshuman.pdf"),
+    (_model_panels("humanevalpack", language="java"), "bar_hep_java_vshuman.pdf"),
+    (_model_panels("humanevalpack", language="js"), "bar_hep_js_vshuman.pdf"),
+]:
+    plot_grouped_bars(joined, panels, FIG_DIR / name)
+PY
+
+# GoF vs native, temperature lines, frontier, information ceiling, SpS
+python3 - <<'PY'
+import sys; sys.path.insert(0, "notebooks")
+from paper_main_results import (
+    FIG_DIR, load_frames, load_gof_summary, load_sps,
+    plot_gof_vs_native, plot_gof_by_temperature, plot_gof_frontier,
+    plot_information_ceiling, plot_temperature_lines, plot_sps_tradeoff,
+    write_sps_table, write_sps_mws_mse_table,
+)
+_, _, joined = load_frames(negatives="human")
+gof = load_gof_summary(negatives="human")
+plot_gof_vs_native(gof, FIG_DIR / "gof_vs_native_vshuman.pdf")
+plot_gof_by_temperature(FIG_DIR / "gof_by_temperature_vshuman.pdf", negatives="human")
+plot_gof_frontier(joined, gof, FIG_DIR / "gof_frontier_T1_vshuman.pdf")
+plot_temperature_lines(joined, FIG_DIR / "temperature_lines_vshuman.pdf")
+plot_information_ceiling(FIG_DIR / "information_ceiling_T1_vshuman.pdf",
+                         negatives="human", temperature=1.0)
+write_sps_table(load_sps()); write_sps_mws_mse_table()
+plot_sps_tradeoff(load_sps(), FIG_DIR / "sps_tradeoff.pdf")
+PY
+
+# Optional: regenerate the full appendix LaTeX bundle into tables/
+python notebooks/paper_main_results.py appendix
+```
+
 
 ## Smoke tests
 
@@ -642,11 +743,13 @@ python -m unittest \
 - `detection/gof/` — GoF `detect_utils`, Irwin–Hall PIT, `GoFDetector` adapter
 - `evaluation/` — datasets, pipelines, `pass_at_k`, `code_completion`, editors/analyzers
 - `experiments/` — `generation_cache.py`, `run_generate.py`, RQ runners
-- `scripts/` — batch `run_*_ckpt_batch.sh`, `run_*_from_generations.sh`, `postprocess_generations_cache`
-- `tables/` — LaTeX result tables (e.g. `detectability_clean.tex`)
+- `scripts/` — batch `run_*_ckpt_batch.sh`, `run_*_from_generations.sh`, GoF/SpS helpers, entropy analysis
+- `notebooks/paper_main_results.py` — regenerate paper figures/tables from `outputs/`
 - `visualize/`, `font/` — MarkLLM visualization assets
-- `config/` — per-algorithm JSON configs
+- `config/` — per-algorithm JSON configs (paper defaults: SynthID bernoulli+top-k 40, Unbiased `ignore_history=0`)
 - `dataset/` — HumanEval/MBPP JSONL; HumanEvalPack/DS-1000 downloaded locally (gitignored)
+- `outputs/` — local generation / quality / detect / GoF / SpS caches (gitignored)
+- `tables/`, `figures/`, `notebooks/figures/` — local paper artifacts only (gitignored)
 
 ## Recent additions (scripts & naming)
 

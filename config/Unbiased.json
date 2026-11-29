@@ -1,10 +1,11 @@
 {
+    "_comment": "Unbiased delta-reweight with skip-on-repeat (ignore_history=0): canonical sequence-level unbiasedness for generation and detection.",
     "algorithm_name": "Unbiased",
     "type": "delta",
     "n_grid": 10,
     "key": 42,
     "prefix_length": 5,
     "p_threshold": 0.0005,
-    "ignore_history_generation": 1,
-    "ignore_history_detection": 1
+    "ignore_history_generation": 0,
+    "ignore_history_detection": 0
 }

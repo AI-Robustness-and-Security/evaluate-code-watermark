@@ -163,6 +163,9 @@ if meta.get("language"):
 prompt_mode = meta.get("prompt_mode") or "completion"
 if prompt_mode != "completion":
     emit("--prompt_mode", prompt_mode)
+# Prefer the cache's own config (e.g. Unbiased ignore_history=0 ablation).
+if meta.get("config_path"):
+    emit("--config_path", meta["config_path"])
 PY
 }
 

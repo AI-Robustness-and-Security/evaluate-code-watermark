@@ -74,7 +74,7 @@ def run_cache(cache: Path, base: TransformersConfig, args) -> Path:
     meta = data["meta"]
     algorithm = meta["algorithm"]
     tc = sampling_config(base, meta, algorithm)
-    watermark = load_watermark(algorithm, tc)
+    watermark = load_watermark(algorithm, tc, meta.get("config_path"))
     stepper = WatermarkStepper.for_model(base.model, tc.gen_kwargs, watermark.logits_processor)
     tokenizer = base.tokenizer
     prompt_mode = meta.get("prompt_mode") or "completion"

@@ -1,5 +1,5 @@
 {
-    "_comment": "top_k 40 bounds the tournament to the top 40 tokens of the tempered distribution. per_sample_keys gives every sampled sequence its own key offset, matching how PF, Unbiased and EXPEdit key their samples.",
+    "_comment": "Paper default: discrete bernoulli g-values, top_k=40 tournament on the tempered logits, and sampling with top_p=1.0 (no nucleus). Pass --top_p 1.0 at generation time. per_sample_keys gives every sequence its own key offset.",
     "algorithm_name": "SynthID",
     "ngram_len": 5,
     "keys": [

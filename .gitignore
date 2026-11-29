@@ -57,15 +57,38 @@ dataset/ds1000/__pycache__/
 .DS_Store
 Thumbs.db
 
-# temporary script files
+# Temporary / one-off shell and debug scripts (root and elsewhere)
+temp_*.sh
+temp_*.py
 *.sh
-*.png
-scripts/trace_expedit_temperature.py
-temp_synthid_generate_topk40.py
 
-# notebooks, tables, figures
-notebooks/figures/
-notebooks/paper_main_results.ipynb
-notebooks/paper_main_results.py
+# Track the reproduction shell helpers under scripts/
+!scripts/run_quality_from_generations.sh
+!scripts/run_detectability_from_generations.sh
+!scripts/run_speculative.sh
+!scripts/run_gof_detect.sh
+!scripts/regenerate_generations.sh
+!scripts/run_synthid_ckpt_batch.sh
+!scripts/run_pf_ckpt_batch.sh
+!scripts/run_unbiased_ckpt_batch.sh
+!scripts/run_expedit_ckpt_batch.sh
+
+# Explicitly keep one-off / ablation runners ignored even if under scripts/
+scripts/generate_starcoder_hep_ds1000.sh
+scripts/run_unbiased_ignore_history0.sh
+scripts/run_unbiased_ignore_history0_entropy_ceiling.sh
+scripts/run_unbiased_sps_ignore_history0.sh
+scripts/trace_expedit_temperature.py
+
+# Paper LaTeX dumps and rendered figures (regenerate locally; do not publish)
 figures/
 tables/
+notebooks/figures/
+notebooks/paper_main_results.ipynb
+notebooks/__pycache__/
+notebooks/convert_inline_to_real.ipynb
+
+# Upstream / local clones (not part of this project)
+MarkLLM/
+code-watermark/
+synthid-text/
