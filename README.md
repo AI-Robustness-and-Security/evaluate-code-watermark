@@ -1,8 +1,18 @@
 # Evaluate Code Watermark
 
-Scaffold for evaluating text watermarks on **code generation**, adapted from [MarkLLM](https://github.com/THU-BPM/MarkLLM). The goal is to measure how well watermarking methods preserve functional correctness (Pass@k), remain detectable (including under edits), behave under code-specific conditions, and stay practical. The focus is on distortion-free watermarks for code.
+Scaffold for evaluating text watermarks on **code generation**, adapted from [MarkLLM](https://github.com/THU-BPM/MarkLLM). The focus is on distortion-free watermarks for code: quality (Pass@k), detectability (including under edits), mechanism under low entropy / short outputs, and practicality (including speculative decoding).
 
 Dataset field packing is checked against [code-watermark](https://github.com/TimeLovercc/code-watermark) `lm_eval` task APIs. GoF detection follows [GoF-for-Watermark-Detection](https://github.com/hwq0726/GoF-for-Watermark-Detection) (He et al., NeurIPS 2025).
+
+## Research questions
+
+| RQ | Focus | Main runners / outputs |
+|---|---|---|
+| **RQ1** Quality and detectability | Pass@k vs unwatermarked and vs KGW/SWEET; AUROC / TPR under clean and semantics-preserving edits | `run_quality`, `run_detectability` (+ GoF), `outputs/quality/`, `outputs/detectability/`, `outputs/gof/` |
+| **RQ2** Mechanism | How low entropy and short outputs shape distortion-free watermarks and detectors | temperature ablations, `compute_sample_entropy.py`, `analyze_gof_power.py`, `outputs/entropy/`, `outputs/gof/analysis/` |
+| **RQ3** Practicality | No extra training / language-specific structure; fit with speculative decoding in compound systems | `run_speculative.sh`, `outputs/generations_sps/`, `outputs/sps/` |
+
+In the paper, the speculative-sampling draft length is written as \(k\) (draft tokens per target call). The CLI still uses `--gamma` / env `GAMMA` for that value so it is not confused with KGW’s vocabulary-split parameter \(\gamma\).
 
 ## Algorithms
 
@@ -68,7 +78,7 @@ Do not commit local `setup.py` path edits unless you intend to change the defaul
 
 **GoF:** needs `numpy` and `scipy` (listed in `requirements.txt`).
 
-**HumanEvalPack Pass@k (system packages):** RQ1 quality for
+**HumanEvalPack Pass@k (system packages):** Quality eval for
 `--dataset humanevalpack` uses Hugging Face
 `Muennighoff/code_eval_octopack`, which **compiles and runs** solutions on the
 host. `pip install` is not enough — install the toolchain inside your
@@ -91,7 +101,7 @@ g++ --version && javac -version && java -version && node --version
 
 HumanEval / MBPP Pass@k use Python `code_eval` only (no `g++`/`javac`/`node`).
 DS-1000 uses HKUNLP `problem.test` (Python subprocess). These HumanEvalPack
-deps are **not** required for RQ2 detectability (detection scores completion
+deps are **not** required for detectability (detection scores completion
 text only).
 
 **Note:** Our OctoPack C++ prep (`evaluation/tools/humanevalpack_eval.py`) does
@@ -168,21 +178,22 @@ No extra `--config_path` is required.
 **EXP-Edit:** `pseudo_length=100`, native detection with `n_runs=50` (see
 `config/EXPEdit.json`).
 
-**SpS (RQ4):** StarCoder2-7B target + StarCoder2-3B draft, `γ=4`, `T=1.0`,
+**SpS (RQ3 practicality):** StarCoder2-7B target + StarCoder2-3B draft,
+draft length \(k{=}4\) (CLI/env: `--gamma` / `GAMMA=4`), `T=1.0`,
 `n_samples=5`, HumanEval + HumanEvalPack C++. MWS = `--draft_watermark`;
 MSE = `--mse` (distortion-free methods only).
 
 ```bash
 # Maintain watermark strength (MWS)
-DRAFT_WATERMARK=1 ALGORITHMS="KGW SynthID Unbiased EXPEdit" \
+DRAFT_WATERMARK=1 GAMMA=4 ALGORITHMS="KGW SynthID Unbiased EXPEdit" \
   bash scripts/run_speculative.sh
 
 # Maintain sampling efficiency (MSE; no KGW)
-MSE=1 ALGORITHMS="SynthID Unbiased EXPEdit" \
+MSE=1 GAMMA=4 ALGORITHMS="SynthID Unbiased EXPEdit" \
   bash scripts/run_speculative.sh
 ```
 
-## Pass@k and shared generations (RQ1 / RQ2)
+## Pass@k and shared generations
 
 Quality and detectability share one generation cache under
 `outputs/generations/{algorithm}_{dataset}_{model}_n{n_samples}.json`.
@@ -241,12 +252,12 @@ has started (`truncate_at_dedent`). MBPP uses a different list
 split. DS-1000 stops at `</code>` / `# SOLUTION END` after dropping `BEGIN SOLUTION` markers. HumanEvalPack C++/Java/JS use brace-based `remove_last_block` (no Python `\ndef` stops). Java also strips `public static void main` / `public class Main` (demo harness; gold is method body + class closer only).
 
 The shared cache stores **prompt-stripped, stop-truncated completions**.
-RQ1 and RQ2 then concatenate differently (`assemble_program` in
+Quality and detect then concatenate differently (`assemble_program` in
 `evaluation/tools/pass_at_k.py`):
 
 | Stage | What is used |
 |---|---|
-| **Detect (RQ2)** | completion only (do not re-prepend the dataset prompt, instruct wrap, or chat template) |
+| **Detect** | completion only (do not re-prepend the dataset prompt, instruct wrap, or chat template) |
 | **Pass@k HumanEval / MBPP** | `task + completion` (+ test / `check(entry_point)` via HF `code_eval`) |
 | **Pass@k HumanEvalPack** | bare code stub (`reference["task"]`) + completion, then OctoPack (not the NL instruct string in `cache["prompt"]`) |
 | **Pass@k DS-1000** | `prompt + completion` into HKUNLP `problem.test()`; Chen Pass@k over the binaries |
@@ -375,7 +386,7 @@ When the run finishes (or on a successful resume), it also writes the
 shared `outputs/generations/` JSON for quality / reuse.
 
 ```bash
-# Recommended for large or long-running RQ2 jobs
+# Recommended for large or long-running detectability jobs
 python -m experiments.run_detectability_ckpt \
   --algorithm KGW --dataset humaneval \
   --max_samples 20 --n_samples 2 --detector native
@@ -428,7 +439,7 @@ is empty:
 - PF: `<= ngram` (default 8) — previously scored as 0
 - EXPEdit / ITSEdit: empty encoding only (no n-gram window)
 
-RQ2 skips those pairs and records `n_considered`, `n_scored`, `n_skipped`
+Detectability skips those pairs and records `n_considered`, `n_scored`, `n_skipped`
 (split by WM / unWM) in the JSON. HumanEval stop truncation often leaves
 very short bodies, so a non-trivial skip rate is expected, not a crash.
 
@@ -447,7 +458,7 @@ python -m experiments.run_detectability \
   --reuse_generations --rule target_fpr --target_fpr 0.1
 ```
 
-### Robustness attacks (RQ2)
+### Robustness attacks
 
 `--attack` edits each cached completion in memory, both watermarked and
 unwatermarked, and then detects on the edited text. Generation caches are
@@ -560,28 +571,34 @@ Prompts and references follow [code-watermark](../code-watermark) `lm_eval` task
 
 Run from `evaluate-code-watermark/`.
 
-Shared flags include: `--algorithm`, `--dataset`, `--model`, `--dtype` (default `bfloat16`), `--prompt_mode {completion,instruct}` (default `completion`), `--language {cpp,java,js}` (required for HumanEvalPack), `--library` (optional DS-1000 filter), `--n_samples`, `--pass_k`, `--temperature`, `--seed`, `--reuse_generations` / `--force_regenerate`, `--generations_path`, `--detect_sample_index` (RQ2: score the `i`-th sample per prompt when `n_samples > 1`), `--from_huggingface`, `--mbpp_zero_shot`, … Device/dtype are independent of `--detector native` vs `gof`. HumanEvalPack Pass@k needs system packages per **Install** (`g++` + `libssl-dev` for C++; JDK for Java; Node for JS).
+Shared flags include: `--algorithm`, `--dataset`, `--model`, `--dtype` (default `bfloat16`), `--prompt_mode {completion,instruct}` (default `completion`), `--language {cpp,java,js}` (required for HumanEvalPack), `--library` (optional DS-1000 filter), `--n_samples`, `--pass_k`, `--temperature`, `--seed`, `--reuse_generations` / `--force_regenerate`, `--generations_path`, `--detect_sample_index` (score the `i`-th sample per prompt when `n_samples > 1`), `--from_huggingface`, `--mbpp_zero_shot`, … Device/dtype are independent of `--detector native` vs `gof`. HumanEvalPack Pass@k needs system packages per **Install** (`g++` + `libssl-dev` for C++; JDK for Java; Node for JS).
 
 ```bash
-# RQ3 — length / entropy vs detection
-python -m experiments.run_mechanism --algorithm KGW --dataset humaneval --max_samples 5
+# RQ1 — Pass@k (see also run_quality examples above)
+python -m experiments.run_quality \
+  --algorithm Unbiased --dataset humaneval --max_samples 10 --n_samples 2 --pass_k 1 2 \
+  --reuse_generations
 
-# RQ4 — wall-clock practicality
-python -m experiments.run_practicality --algorithm KGW --dataset humaneval --max_samples 3
-
-# RQ2 — GoF on continuous SynthID
+# RQ1 — detectability / GoF (paper SynthID is bernoulli + native; GoF needs continuous config)
 python -m experiments.run_detectability \
-  --algorithm SynthID --dataset humaneval --attack none \
-  --detector gof --gof_test kuiper --gof_alpha 0.01
+  --algorithm Unbiased --dataset humaneval --attack none \
+  --detector native --detect_sample_index 0 --negatives human
+
+# RQ2 — entropy budgets for information-ceiling analysis
+python scripts/compute_sample_entropy.py \
+  --generations_paths outputs/generations/Unbiased_humaneval_starcoder2-7b_n20_T1.json \
+  --output_dir outputs/entropy --skip_existing
+
+# RQ3 — speculative sampling (draft length k; CLI flag --gamma)
+GAMMA=4 DRAFT_WATERMARK=1 ALGORITHMS=Unbiased DATASETS=humaneval \
+  bash scripts/run_speculative.sh
 ```
 
-Outputs: `outputs/generations/`, `outputs/quality/`, `outputs/detectability/{clean,robustness}/`, `outputs/detect_ckpt/` (JSONL from `run_detectability_ckpt`), `outputs/mechanism/`, `outputs/practicality/`.
-
-**RQ map:** RQ1 quality (Pass@k) · RQ2 detectability (+ robustness / GoF) · RQ3 mechanism · RQ4 practicality.
+Outputs: `outputs/generations/`, `outputs/quality/`, `outputs/detectability/{clean,robustness}/`, `outputs/detect_ckpt/` (JSONL from `run_detectability_ckpt`), `outputs/gof/`, `outputs/entropy/`, `outputs/generations_sps/`, `outputs/sps/`.
 
 ## Scripts (`scripts/`)
 
-Shell helpers for batch RQ2 generation+detection and for re-scoring existing caches.
+Shell helpers for batch generation/detection and for re-scoring existing caches.
 Run from `evaluate-code-watermark/`. Extra CLI flags are forwarded to the underlying
 `python -m experiments.*` call (e.g. `--dtype float32`).
 
@@ -615,7 +632,7 @@ exits non-zero if any cache is collapsed (every sample identical).
 ### Re-score existing generation caches
 
 Use these when `outputs/generations/` already has WM/unWM samples and you only
-need RQ1 or RQ2 metrics (no regeneration).
+need quality or detectability metrics (no regeneration).
 
 **Detectability** — `run_detectability_from_generations.sh`
 
@@ -739,101 +756,18 @@ python -m unittest \
 
 ## Layout
 
-- `watermark/` — seven algorithms + `AutoWatermark` / `AutoConfig`
-- `detection/gof/` — GoF `detect_utils`, Irwin–Hall PIT, `GoFDetector` adapter
-- `evaluation/` — datasets, pipelines, `pass_at_k`, `code_completion`, editors/analyzers
-- `experiments/` — `generation_cache.py`, `run_generate.py`, RQ runners
-- `scripts/` — batch `run_*_ckpt_batch.sh`, `run_*_from_generations.sh`, GoF/SpS helpers, entropy analysis
-- `notebooks/paper_main_results.py` — regenerate paper figures/tables from `outputs/`
+- `watermark/` — algorithms and AutoWatermark / AutoConfig
+- `detection/gof/` — GoF pivots, Irwin–Hall PIT, detector adapter
+- `evaluation/` — datasets, pipelines, Pass@k, code completion, attack editors
+- `experiments/` — generation cache and RQ runners
+- `scripts/` — batch ckpt / from-generations helpers, GoF and SpS, entropy analysis
+- `notebooks/paper_main_results.py` — regenerate paper figures and tables from outputs/
 - `visualize/`, `font/` — MarkLLM visualization assets
-- `config/` — per-algorithm JSON configs (paper defaults: SynthID bernoulli+top-k 40, Unbiased `ignore_history=0`)
-- `dataset/` — HumanEval/MBPP JSONL; HumanEvalPack/DS-1000 downloaded locally (gitignored)
-- `outputs/` — local generation / quality / detect / GoF / SpS caches (gitignored)
+- `config/` — per-algorithm JSON (paper: SynthID bernoulli + top-k 40; Unbiased ignore_history=0)
+- `dataset/` — HumanEval/MBPP JSONL; HumanEvalPack/DS-1000 downloads (gitignored)
+- `outputs/` — local generation, quality, detect, GoF, entropy, SpS caches (gitignored)
 - `tables/`, `figures/`, `notebooks/figures/` — local paper artifacts only (gitignored)
-
-## Recent additions (scripts & naming)
-
-| Item | Role |
-|---|---|
-| `scripts/run_synthid_ckpt_batch.sh` | Batch `run_detectability_ckpt` for SynthID across datasets/models |
-| `scripts/run_pf_ckpt_batch.sh` | Same for PF |
-| `scripts/run_unbiased_ckpt_batch.sh` | Same for Unbiased |
-| `scripts/run_expedit_ckpt_batch.sh` | Same for EXPEdit |
-| `scripts/run_detectability_from_generations.sh` | RQ2 detect on existing `outputs/generations/` caches |
-| `scripts/run_quality_from_generations.sh` | RQ1 Pass@k on existing caches; skips misnamed ckpt JSONL |
-| `scripts/regenerate_generations.sh` | Rebuild all version-1 caches with batched re-keyed sampling |
-| `scripts/report_generation_diversity.py` | Mean distinct completions per task; flags collapsed PF/Unbiased caches |
-| `tables/detectability_clean.tex` | Paper-ready detectability tables from `outputs/detectability/clean/` |
-
-**Naming / behavior tweaks**
-
-- **Quality JSON** — `outputs/quality/{algorithm}_{dataset_slug}_{model_slug}_n{n_samples}_pass.json`
-  (always includes model slug so the same algorithm+dataset with different LMs do not overwrite).
-- **Batched generation** — every watermark is a `LogitsProcessor`; `n_samples`
-  completions come from one `generate` with `num_return_sequences`. PF, EXPEdit,
-  and Unbiased(delta) draw a per-sequence key offset so Pass@k is not a single
-  keyed draw repeated 20 times (see **Batched sampling, per-sample keys**).
-- **Pruned MarkLLM fork** — seven watermark algorithms (SynthID, Unbiased, EXPEdit, ITSEdit, PF,
-  KGW, SWEET); removed unused text-only datasets and methods. Restored `visualize/`, `font/`,
-  `requirements.txt` from upstream MarkLLM.
-
-## Changes since `648a1d9` (Update json naming in detectability.clean path)
-
-Stop-truncated shared cache, ROC-style TPR@FPR, fixed-threshold mode,
-skip-not-score for short completions, `--prompt_mode`, and HumanEvalPack /
-DS-1000 wiring. Do **not** commit `outputs/`, downloaded MBPP/HumanEvalPack
-JSONL, the DS-1000 zip/tree, or rebuilt Cython `levenshtein.c`.
-
-### Added
-
-| File | Role |
-|---|---|
-| `evaluation/tools/code_completion.py` | HumanEval/MBPP stop lists, HEP `remove_last_block`, Java `main`/`Main` strip, DS-1000 SOLUTION prefix/stops, chat-template `format_generation_prompt` |
-| `evaluation/tools/humanevalpack_eval.py` | OctoPack language map, cpp/java program tweaks, timeouts/workers |
-| `evaluation/tools/cpp_exec.py` | Sandboxed C++ Pass@k runner (rlimits, process-group kill, toolchain guard) |
-| `evaluation/tools/ds1000_harness.py` | HKUNLP zip download + completion-mode problem load |
-| `scripts/postprocess_generations_cache.py` | Offline stop-truncate an existing `outputs/generations/` JSON (avoid regenerating) |
-| `scripts/run_synthid_ckpt_batch.sh` | Batch SynthID `run_detectability_ckpt` jobs |
-| `scripts/run_pf_ckpt_batch.sh` | Batch PF ckpt jobs |
-| `scripts/run_unbiased_ckpt_batch.sh` | Batch Unbiased ckpt jobs |
-| `scripts/run_expedit_ckpt_batch.sh` | Batch EXPEdit ckpt jobs |
-| `scripts/run_detectability_from_generations.sh` | Batch RQ2 detect from existing generation caches |
-| `scripts/run_quality_from_generations.sh` | Batch RQ1 Pass@k from existing generation caches |
-| `scripts/regenerate_generations.sh` | Rebuild version-1 caches (batched generate, per-sample keys, T=0.2 / top_p=0.95) |
-| `scripts/report_generation_diversity.py` | Distinct-completion report; exits non-zero if a cache is collapsed |
-| `tables/detectability_clean.tex` | LaTeX detectability result tables |
-| `scripts/__init__.py` | Package marker so `python -m scripts.postprocess_generations_cache` works |
-| `test/test_code_completion.py` | Stop-cut / nested-`if` / column-0 helper tests |
-| `test/test_detect_short_sequence.py` | Skip contract for KGW/SWEET/Unbiased/PF/EXPEdit/ITSEdit when too short |
-| `test/test_watermark_batching.py` | Per-sample keys, temperature/top-p on one-hot processors, cache version 2 |
-| `test/test_pf_generate.py` | End-to-end batched `generate` diversity + detect round-trip on gpt2 |
-
-### Edited
-
-| File | What changed |
-|---|---|
-| `experiments/common.py` | `--prompt_mode {completion,instruct}`; `--top_p` / `--gen_batch_size`; `trust_remote_code=True` on model/tokenizer load |
-| `experiments/generation_cache.py` | Batched `num_return_sequences`; `cache_version` 2; `watermarked_key_offsets` |
-| `experiments/run_detectability.py` | Re-keys PF/Unbiased per sample; `--threshold_mode`; ROC TPR@FPR; skip `invalid` |
-| `experiments/run_detectability_ckpt.py` | Same detect / skip / threshold logic; language-aware ckpt names |
-| `experiments/run_quality.py` | `code_eval` (HE/MBPP), OctoPack java/js + sandboxed C++ runner (HEP), HKUNLP `problem.test` + Chen (DS-1000); quality JSON includes model slug |
-| `watermark/pf/pf.py` | `PFLogitsProcessor` (batched generate, per-sample key offsets; dropped the 1-D `max_seq_len` loop) |
-| `watermark/exp_edit/exp_edit.py` | `EXPEditLogitsProcessor` with counter/shift; temperature applied before exp-sampling |
-| `watermark/unbiased/unbiased.py` | Per-sample key offsets; warps before delta-reweight; per-row context history |
-| `watermark/synthid/synthid.py` | No internal temperature; `preprocess` resets tournament state per `generate` |
-| `watermark/base.py` | `generate_*_batch`, `KeyedProcessorMixin`, `build_sampling_warpers` |
-| `evaluation/dataset.py` | HEP requires `--language {cpp,java,js}`; DS-1000 loads HKUNLP zip not HF JSONL |
-| `evaluation/tools/pass_at_k.py` | `assemble_program`: HEP stub+body; DS-1000 `task + completion.strip()` |
-| `evaluation/tools/text_quality_analyzer.py` | `DS1000Judger` via HKUNLP `problem.test` (no longer a stub) |
-| `evaluation/tools/success_rate_calculator.py` | `get_roc_auc` / `get_tpr` / `find_code_start`; `FundamentalSuccessRateCalculator` score+threshold cuts; dynamic `target_fpr` uses ROC TPR |
-| `watermark/synthid/synthid.py` | Length `<= ngram_len` → `invalid` / `score=None` (not 0.5); empty `unfold`; bfloat16 `.float()` before numpy |
-| `watermark/kgw/kgw.py`, `sweet/sweet.py`, `unbiased/unbiased.py`, `pf/pf.py`, `exp_edit/exp_edit.py`, `its_edit/its_edit.py` | Same `unscored_detection` skip in `detect_watermark` (prefix/n-gram/empty) |
-| `watermark/base.py` | Shared `unscored_detection` / `min_detect_context_len` |
-| `detection/gof/adapter.py`, `detection/gof/wrapper.py` | Skip / `invalid` for empty or short SynthID pivots |
-| `evaluation/dataset.py` | MBPP few-shot: read problem text from `text` **or** HF `prompt` |
-| `test/test_detectability_metrics.py`, `test/test_dataset_contracts.py`, `test/test_pass_at_k.py`, `test/test_code_completion.py` | ROC TPR@FPR, skip counts, HEP/DS-1000 assembly and stop contracts |
-| `README.md` | HumanEvalPack / DS-1000, Pass@k vs detect, `--language` / `--library` |
 
 ## Status
 
-Pass@k + shared generations are wired for HumanEval/MBPP, HumanEvalPack (cpp/java/js via OctoPack), and DS-1000 (HKUNLP `problem.test` + Chen). `run_detectability` / `run_quality` generate-on-miss into `outputs/generations/`. P-value detectors use `resolve_reverse` (not `-log(p)`). Short gens are skipped, not scored 0.5. EXPEdit/ITSEdit GoF pivots are follow-ups.
+Pass@k and shared generations cover HumanEval/MBPP, HumanEvalPack (cpp/java/js via OctoPack), and DS-1000 (HKUNLP problem.test + Chen). Detectability and quality generate-on-miss into outputs/generations/. P-value detectors use resolve_reverse (not -log(p)). Short completions are skipped, not scored 0.5. Do not commit outputs/, downloaded corpora, or rebuilt Cython levenshtein.c.
