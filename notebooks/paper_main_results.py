@@ -646,7 +646,6 @@ def write_gof_table(frame: pd.DataFrame, path: Path = GOF_TABLE_PATH) -> str:
     else:
         temps = sorted({s.rsplit("T=", 1)[-1].split()[0] for s in frame["setting"]})
     lines = [
-        "% Native vs pivot-based (GoF) detection. Written by notebooks/paper_main_results.py",
         "% (write_gof_table) from outputs/gof/summary.csv. Requires booktabs, multirow.",
         r"\begin{table*}[t]",
         r"\centering",
@@ -901,7 +900,6 @@ def write_sps_table(frame: pd.DataFrame, path: Path = SPS_TABLE_PATH) -> str:
     Columns: Accept., Tok/call, Delta Pass@1, TPR@5%.
     """
     lines = [
-        "% RQ4: watermarking with speculative sampling. Written by notebooks/paper_main_results.py",
         "% (write_sps_table) from outputs/sps/g4_dwm. Requires booktabs, multirow.",
         r"\begin{table}[t]",
         r"\centering",
@@ -1030,7 +1028,6 @@ def write_sps_mws_mse_table(
 
     # Table 1: per method, MWS then MSE.
     lines = [
-        "% MWS vs MSE under speculative sampling. Written by notebooks/paper_main_results.py",
         f"% (write_sps_mws_mse_table) from outputs/sps/{mws_run} and outputs/sps/{mse_run}.",
         "% Requires booktabs, multirow.",
         r"\begin{table*}[t]",
@@ -1355,7 +1352,6 @@ def write_clean_detect_quality_tables(frame: pd.DataFrame, temperature: float = 
         for benches, metrics, env, colsep, name, label in specs
     ]
     header = [
-        "% Detectability + quality (clean) tables. Written by notebooks/paper_main_results.py",
         f"% (write_clean_detect_quality_tables, negatives={negatives}).",
         "% Detectability: outputs/detectability/clean/ (AUROC, TPR at FPR <= 1%).",
         "% Quality (watermarked Pass@k): outputs/quality/*_pass*.json.",
@@ -1422,8 +1418,6 @@ def write_temperature_ablation_tables(frame: pd.DataFrame, temperatures: tuple =
             caption=rf"Non-distortionary clean detectability on {name} (\%)." "\n" + detect_caption,
             **common))
     header = [
-        "% Non-distortionary temperature ablation: SynthID, Unbiased, EXPEdit. Written by",
-        f"% notebooks/paper_main_results.py (write_temperature_ablation_tables, negatives={negatives}).",
         "% SynthID rows are the top-k 40, no-nucleus runs with one key per sample.",
         f"% Temperatures: {', '.join(f'{t:g}' for t in temperatures)}.",
         "% Quality: outputs/quality/; detection: outputs/detectability/clean/ (fpr0.01 and fpr0.05 runs).",
@@ -1464,8 +1458,6 @@ def write_per_model_tables(frame: pd.DataFrame, temperature: float = 0.6, path: 
                          r"TPR is at FPR~$\leq 1\%$ / $\leq 5\%$. " + _negatives_note(negatives) + "\n"
                          r"\textbf{Bold}: best per detectability number.")))
     header = [
-        f"% Temperature {temperature:g}: one pair of benchmarks per table, one model per table. Written by",
-        f"% notebooks/paper_main_results.py (write_per_model_tables, negatives={negatives}).",
         "% Detectability: outputs/detectability/clean/ (fpr0.01 and fpr0.05 runs). AUROC is threshold-free.",
         "% SynthID rows are the top-k 40, no-nucleus runs with one key per sample.",
         "% TPR column is TPR at FPR <= 1% / TPR at FPR <= 5%.",
@@ -1501,8 +1493,6 @@ def write_main_table_from_frame(frame: pd.DataFrame, negatives: str = "unwaterma
                  r"TPR is at FPR~$\leq 1\%$. " + _negatives_note(negatives) + "\n"
                  r"\textbf{Bold}: best per detectability column."))
     header = [
-        "% Main-text table: Qwen2.5-Coder-7B, T=0.6, HumanEval and MBPP. Written by",
-        f"% notebooks/paper_main_results.py (write_main_table_from_frame, negatives={negatives}).",
         f"% Base is unwatermarked {base_method} Pass@k from the same temperature.",
         "% TPR is at FPR <= 1%. Bold is the best detectability number among watermarked rows.",
     ]
@@ -1805,7 +1795,6 @@ def write_calibration_table(
         "dead_code": "Dead code",
     }
     lines = [
-        "% GoF null calibration (human negatives). Written by notebooks/paper_main_results.py",
         "% (write_calibration_table) from outputs/gof/analysis/calibration_vshuman.csv.",
         "% Requires booktabs, multirow.",
         r"\begin{table*}[t]",
@@ -1910,7 +1899,6 @@ def write_gof_table_with_tpr05(
     else:
         temps = sorted({s.rsplit("T=", 1)[-1].split()[0] for s in frame["setting"]})
     lines = [
-        "% Native vs GoF with TPR@1% and TPR@5%. Written by notebooks/paper_main_results.py",
         "% (write_gof_table_with_tpr05). Requires booktabs, multirow.",
         r"\begin{table*}[t]",
         r"\centering",
@@ -1955,137 +1943,6 @@ def write_gof_table_with_tpr05(
     print(f"Wrote {path}")
     return text
 
-
-APPENDIX_MAIN_SETUP = r"""
-\subsection*{Experimental setup for the main-result tables}
-\label{app:main-results-setup}
-
-\paragraph{How the tables are organized.}
-We split the full quality--detectability matrix so that each table is readable
-on one page.
-Every table below is for \emph{one} model and \emph{one} decoding temperature,
-and reports \emph{exactly two} benchmarks side by side:
-HumanEval with MBPP; DS-1000 (NumPy) with HumanEvalPack C++; and
-HumanEvalPack Java with HumanEvalPack JavaScript.
-(For HumanEvalPack the two columns are languages of the same suite rather than
-two datasets.)
-The three models are Qwen2.5-Coder-7B, OpenCoder-1.5B-Instruct, and
-StarCoder2-7B; the three temperatures are $T\in\{0.2,0.6,1.0\}$.
-Within each table, rows are Base, then the distortionary methods (KGW, SWEET),
-then SynthID, Unbiased, and EXPEdit.
-Each watermarked cell reports Pass@$1$, Pass@$10$ (when defined), AUROC, and
-TPR at FPR~$\leq 1\%$\,/\,$\leq 5\%$ (\%).
-\textbf{Bold} marks the best detectability entry in each column among
-watermarked rows.
-
-\paragraph{What the Base row is.}
-Base is the \emph{unwatermarked} Pass@$k$ from the Unbiased generation caches
-at the same model and temperature, under the shared nucleus protocol
-($\mathrm{top\text{-}}p{=}0.95$, no top-$k$).
-It is \emph{not} a per-method matched control.
-For KGW, SWEET, Unbiased, and EXPEdit the watermarked sampler matches that
-protocol, so Base is the right quality reference.
-SynthID uses a different sampler (below); its Pass@$k$ gap versus Base mixes
-sampler truncation with any watermark effect and should not be read as
-tournament distortion.
-
-\paragraph{Shared decoding and evaluation protocol.}
-Unless a method overrides a knob below, every run uses
-$n{=}20$ samples per task, nucleus sampling with $\mathrm{top\text{-}}p{=}0.95$,
-at most $200$ new tokens, completion-mode prompts, and \texttt{bfloat16}
-weights on GPU.
-Detectability scores the stop-truncated completion body only (first sample
-per task); Pass@$k$ reassembles the program (stub/prompt + body) before
-execution.
-
-\paragraph{Detectability metrics and the target-FPR rule.}
-Negatives for all ROC-style metrics are human-written reference solutions
-(one per task; $N_{\mathrm{neg}}$ equals the benchmark size when every
-reference is scorable---$164$ on HumanEval / HumanEvalPack, $257$ on MBPP,
-$220$ on DS-1000 NumPy).
-AUROC is threshold-free.
-TPR uses MarkLLM's \emph{target-FPR} rule: on the pooled score list, choose the
-most permissive threshold whose empirical FPR on the human negatives is
-$\le$ the target ($1\%$ or $5\%$).
-With $164$ negatives, FPR~$\le 1\%$ admits at most one false positive
-($\approx 0.61\%$).
-Empty or too-short bodies (and any completion the detector marks
-\texttt{invalid}, e.g.\ shorter than the method's $n$-gram / prefix) are
-\emph{skipped}, never scored with a dummy value; a task contributes to TPR /
-AUROC only when both the watermarked body and the paired negative are
-scorable.
-The TPR denominator is therefore that method-specific scored count $N$, which
-can be $<N_{\mathrm{task}}$ (e.g.\ Qwen HumanEval at $T{=}0.2$: KGW $N{=}137$,
-SWEET $N{=}43$, Unbiased $N{=}159$, EXPEdit $N{=}164$).
-AUROC below $50\%$ is reported as computed: it means human negatives scored
-\emph{more} watermark-like than the watermarked completions under that
-detector (no usable signal). Scores are \emph{not} inverted to force
-AUROC~$\ge 50$.
-
-\paragraph{KGW.}
-Kirchenbauer et al.\ green-list bias with green-list fraction
-$\gamma{=}0.5$, logit boost $\delta{=}2.0$, hash-seeded green lists from a
-prefix of length $1$, left window, and time-based $f$-scheme.
-The native detector's reference $z$-score threshold is $4.0$ (the metrics
-in these tables are ROC-based, not that fixed cut).
-
-\paragraph{SWEET.}
-Same green-list geometry as KGW ($\gamma{=}0.5$, $\delta{=}2.0$,
-prefix length $1$, $z$-threshold $4.0$), plus SWEET's entropy gate:
-watermarking is applied only when the next-token entropy exceeds $0.9$.
-\emph{Failure case:} StarCoder2-7B on HumanEvalPack JavaScript collapses at
-every temperature (Pass@$1$ about half of Base at $T{=}0.2$; AUROC
-$28$--$57$).
-We flag it as a method$\times$model$\times$language failure (entropy gate and/or
-JS tokenization / stop behaviour) rather than a representative SWEET point.
-
-\paragraph{SynthID.}
-Non-distortionary tournament watermark with Bernoulli $g$-values,
-$n$-gram length $5$, mean detector, and decision threshold $0.52$.
-Terminology (matches the implementation): the config holds a list of
-$30$ keys---one key per tournament \emph{layer}---so the watermarking depth
-is $d{=}30$; $\mathrm{num\_leaves}{=}2$ is the match arity of each layer
-(binary tournament), \emph{not} the depth.
-(The GoF binomial PIT therefore uses $\mathrm{Binomial}(d{=}30,\tfrac12)$,
-not $d{=}2$; see Appendix~\ref{app:gof}.)
-To match the reference SynthID sampling setup we (i)~restrict the tournament
-to the top-$k{=}40$ tokens of the tempered distribution and (ii)~turn nucleus
-sampling \emph{off} ($\mathrm{top\text{-}}p{=}1$) so top-$k$ is not composed
-with a second truncation; the matched unwatermarked half of each SynthID cache
-uses the same top-$k$/no-nucleus settings.
-Every sequence uses its own key offset.
-Under that matched control, mean $\Delta$Pass@$1$
-(watermarked $-$ matched unwatermarked) stays near zero at every temperature
-($\approx -0.2$\,pp over the $18$ model$\times$benchmark cells).
-The growing gap versus the Base row at high $T$ (mean $\Delta$Pass@$1$
-$-0.2$, $-1.5$, $-5.3$\,pp at $T{=}0.2,0.6,1$) is a top-$k$ sampler effect,
-not evidence that the tournament is distortionary.
-
-\paragraph{EXPEdit.}
-Edit-distance / Gumbel-max watermark.
-Native detectability in \emph{these} tables uses pseudo-sequence length
-$100$ and $n_{\mathrm{shift}}{=}50$ detection key-shift runs (defaults in the
-broader literature are often $256$ and $100$), with $p$-threshold $0.2$ and no
-top-$k$ truncation of the sampler.
-Fewer shifts reduce detector cost on long code; we did \emph{not} ablate
-$50$ vs.\ $100$ shifts for AUROC / target-FPR TPR, so we do not claim equal
-power.
-(The GoF appendix is a separate pipeline: it scores all
-$n_{\mathrm{shift}}{=}100$ rows of the length-$100$ key table and
-Bonferroni-adjusts calibration by $\times 100$; see Appendix~\ref{app:gof}.)
-
-\paragraph{Unbiased.}
-Delta-reweight (inverse-CDF) unbiased watermark: grid size $10$, context
-prefix length $5$, and detection $p$-threshold $5{\times}10^{-4}$.
-Delta-reweight preserves the \emph{next-token} distribution in expectation
-over the secret randomness: $\mathbb{E}_E[R_E(P)]=P$ at every step.
-We set $\mathrm{ignore\_history}{=}0$ for both generation and detection, so
-the skip-on-repeat rule is \emph{on}: when a context hash repeats, that step
-is left un-reweighted (generation) / dropped from the LLR sum (detection).
-This is the canonical sequence-level unbiased setting; the GoF pivot extractor
-likewise keeps only the first visit to each context.
-Pass@$1$ remains close to Base in the tables below.
-""".strip()
 
 
 def write_appendix_main_tables(negatives: str = "human") -> str:
@@ -2136,14 +1993,11 @@ def write_appendix_main_tables(negatives: str = "human") -> str:
                 ))
     header = [
         "% Appendix main results: Pass@k, AUROC, TPR@1% / TPR@5% at T=0.2, 0.6, 1.0.",
-        f"% Written by notebooks/paper_main_results.py (write_appendix_main_tables, negatives={negatives}).",
         "% Detectability: outputs/detectability/clean/ (fpr0.01 and fpr0.05). AUROC is threshold-free.",
         "% SynthID rows are the top-k 40, no-nucleus runs with one key per sample.",
         "% TPR column is TPR at FPR <= 1% / TPR at FPR <= 5%.",
         "% Scores are percentages, two decimals. Detect uses --detect_sample_index 0.",
         "% Requires: \\usepackage{booktabs,multirow}",
-        "",
-        APPENDIX_MAIN_SETUP,
     ]
     return _write_tables(path, header, tables)
 
@@ -2153,7 +2007,7 @@ def write_figure_wrapper(stem: str, caption: str, label: str | None = None) -> P
     PAPER_FIG_DIR.mkdir(parents=True, exist_ok=True)
     label = label or f"fig:{stem.replace('_', '-')}"
     text = "\n".join([
-        f"% Auto wrapper for appendix figure {stem}.",
+        f"% Figure wrapper for {stem}.",
         r"\begin{figure}[t]",
         r"\centering",
         rf"\includegraphics[width=\linewidth]{{figures/{stem}.pdf}}",

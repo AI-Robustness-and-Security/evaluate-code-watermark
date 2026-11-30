@@ -80,6 +80,10 @@ scripts/run_unbiased_ignore_history0_entropy_ceiling.sh
 scripts/run_unbiased_sps_ignore_history0.sh
 scripts/trace_expedit_temperature.py
 
+# Local notes / debugging log (do not publish)
+RESULTS.md
+Research_Proposal_Fellowship_Program.pdf
+
 # Paper LaTeX dumps and rendered figures (regenerate locally; do not publish)
 figures/
 tables/
