@@ -2,8 +2,11 @@
 
 Evaluate **distortion-free** text watermarks on **code generation**, adapted from [MarkLLM](https://github.com/THU-BPM/MarkLLM). Dataset packing follows [code-watermark](https://github.com/TimeLovercc/code-watermark). GoF detection follows [GoF-for-Watermark-Detection](https://github.com/hwq0726/GoF-for-Watermark-Detection) (He et al., NeurIPS 2025).
 
-## Research questions
+## Paper
 
+This repository accompanies the paper **"MarkMyCode: Evaluating Distortion-Free Watermarks for Code Generation"** (currently under review). A citation will be added here once it is published.
+
+## Research questions
 | RQ | Focus | Main runners |
 |---|---|---|
 | **RQ1** Quality and detectability | Pass@k vs unwatermarked and vs KGW/SWEET; AUROC / TPR under clean and semantics-preserving edits | `run_quality`, `run_detectability` (+ GoF) |
